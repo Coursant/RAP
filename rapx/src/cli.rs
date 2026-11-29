@@ -33,8 +33,6 @@ pub enum Commands {
     Check(CheckArgs),
     /// detect code optimization opportunities
     Opt,
-    /// export MIR bounds-check assertions and LLVM retention data as JSON
-    BoundsDb,
     /// verify annotated functions in the crate, e.g., identify `#[rapx::verify]` targets
     Verify(VerifyConfig),
 }

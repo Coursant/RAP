@@ -15,7 +15,6 @@ pub trait Analysis {
     fn run(&mut self);
 }
 
-pub(crate) mod boundchecks;
 #[path = "analysis/core/range_analysis/mod.rs"]
 pub(crate) mod remove_const_range;
 #[path = "analysis/core/ssa_transform/mod.rs"]

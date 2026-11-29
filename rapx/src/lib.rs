@@ -169,19 +169,6 @@ pub fn start_analyzer(tcx: TyCtxt, callback: &RapCallback) {
             Opt::new(tcx, 1).start();
         }
 
-        Commands::BoundsDb => {
-            let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-            let path = format!("bounds_checks_{crate_name}.json");
-            match analysis::boundchecks::dump_bounds_assert_database(tcx, &path) {
-                Ok(()) => rap_info!("Dump bounds-check assert database to {}", path),
-                Err(err) => rap_warn!(
-                    "Failed to dump bounds-check assert database to {}: {}",
-                    path,
-                    err
-                ),
-            }
-        }
-
         Commands::Analyze { kind } => match kind {
             AnalysisKind::Alias { strategy } => {
                 let alias = match strategy {
