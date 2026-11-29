@@ -22,7 +22,7 @@ These arguments are the ones you will usually change between runs:
 - If you are doing the standard full online experiment, the stable baseline command is:
   - `--top-n 1000`
   - `--output-dir dataset_bc`
-  - `--toolchain nightly-2025-12-06`
+  - `--toolchain nightly`
   - `--timeout-sec 1800`
 
 ## Online Mode
@@ -33,7 +33,7 @@ Fetch popular crates from crates.io, download sources, run `rapx bounds-db`, and
 python collect_popular_crates_bc_dataset.py \
   --top-n 1000 \
   --output-dir dataset_bc \
-  --toolchain nightly-2025-12-06 \
+  --toolchain nightly \
   --timeout-sec 1800
 ```
 
@@ -49,7 +49,7 @@ Use a smaller sample for quick validation:
 python collect_popular_crates_bc_dataset.py \
   --top-n 10 \
   --output-dir dataset_bc_test \
-  --toolchain nightly-2025-12-06 \
+  --toolchain nightly \
   --timeout-sec 600
 ```
 
@@ -61,7 +61,7 @@ Use a local crate list file instead of fetching the popular-crate snapshot:
 python collect_popular_crates_bc_dataset.py \
   --crates-file crates.txt \
   --output-dir dataset_bc \
-  --toolchain nightly-2025-12-06 \
+  --toolchain nightly \
   --timeout-sec 1800
 ```
 
@@ -96,7 +96,7 @@ Run with JSON input:
 python collect_popular_crates_bc_dataset.py \
   --crates-file crates.json \
   --output-dir dataset_bc \
-  --toolchain nightly-2025-12-06
+  --toolchain nightly
 ```
 
 ## Offline Mode
@@ -107,7 +107,7 @@ Keep the same analysis pipeline, but read crate sources from a local directory i
 python collect_popular_crates_bc_dataset.py \
   --offline \
   --output-dir dataset_bc \
-  --toolchain nightly-2025-12-06 \
+  --toolchain nightly \
   --timeout-sec 1800
 ```
 

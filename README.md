@@ -255,7 +255,7 @@ This repository provides a helper script to build a dataset from popular open-so
 python3 collect_popular_crates_bc_dataset.py \
   --top-n 10 \
   --output-dir dataset_bc \
-  --toolchain nightly-2025-12-06
+  --toolchain nightly
 ```
 
 What it does:

@@ -850,7 +850,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--toolchain",
-        default="nightly-2025-12-06",
+        default="nightly",
         help="Rust toolchain used for cargo +<toolchain> rapx bounds-db.",
     )
     parser.add_argument(
