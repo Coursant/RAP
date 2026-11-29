@@ -3,27 +3,23 @@
 use crate::{
     analysis::{
         Analysis,
-        core::{
-            // Graph used for path-sensitive CFG traversal
-            alias_analysis::default::graph::MopGraph,
-            callgraph::{default::CallGraph, visitor::CallGraphVisitor},
-            range_analysis::{
-                Range, RangeAnalysis,
-                domain::{
-                    ConstraintGraph::ConstraintGraph,
-                    domain::{ConstConvert, IntervalArithmetic, VarNodes},
-                },
-            },
-
-            // SSA / ESSA transformation passes
-            ssa_transform::*,
-        },
-        graphs::scc::Scc,
+        callgraph::{default::CallGraph, visitor::CallGraphVisitor},
+        path::default::PathAnalyzer,
+        remove_const_ssa::PassRunner,
+        ssa_transform::{print_diff, print_mir_graph},
     },
     rap_debug, rap_info,
 };
 
-use rustc_data_structures::fx::FxHashMap;
+use super::{
+    RangeAnalysis,
+    domain::{
+        ConstraintGraph::ConstraintGraph,
+        domain::{ConstConvert, IntervalArithmetic, VarNodes},
+    },
+};
+
+use crate::compat::FxHashMap;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{Body, Place},
@@ -57,7 +53,6 @@ pub struct RangeAnalyzer<'tcx, T: IntervalArithmetic + ConstConvert + Debug> {
 
     pub fn_constraintgraph_mapping: FxHashMap<DefId, ConstraintGraph<'tcx, T>>,
     pub callgraph: CallGraph<'tcx>,
-    pub body_map: FxHashMap<DefId, Body<'tcx>>,
     pub cg_map: FxHashMap<DefId, Rc<RefCell<ConstraintGraph<'tcx, T>>>>,
 
     // Variable nodes collected per function (per call context)
@@ -72,20 +67,11 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> Analysis for RangeAnaly
 where
     T: IntervalArithmetic + ConstConvert + Debug,
 {
-    fn name(&self) -> &'static str {
-        "Range Analysis"
-    }
-
     /// Entry point of the analysis
     fn run(&mut self) {
         // self.start();
         self.only_caller_range_analysis();
         self.start_path_constraints_analysis();
-    }
-
-    fn reset(&mut self) {
-        self.final_vars.clear();
-        self.ssa_places_mapping.clear();
     }
 }
 
@@ -157,7 +143,6 @@ where
             ssa_places_mapping: FxHashMap::default(),
             fn_constraintgraph_mapping: FxHashMap::default(),
             callgraph: CallGraph::new(tcx),
-            body_map: FxHashMap::default(),
             cg_map: FxHashMap::default(),
             vars_map: FxHashMap::default(),
             final_vars_vec: FxHashMap::default(),
@@ -213,26 +198,19 @@ where
                 if self.tcx.is_mir_available(def_id) {
                     rap_info!("Processing function: {}", self.tcx.def_path_str(def_id));
                     let mut body = self.tcx.optimized_mir(def_id).clone();
-                    let body_mut_ref = unsafe { &mut *(&mut body as *mut Body<'tcx>) };
-                    // Run SSA/ESSA passes
                     let mut passrunner = PassRunner::new(self.tcx);
-                    passrunner.run_pass(body_mut_ref, ssa_def_id, essa_def_id);
-                    self.body_map.insert(def_id, body);
-                    // Print the MIR after SSA/ESSA passes
+                    passrunner.run_pass(&mut body, ssa_def_id, essa_def_id);
                     if self.debug {
-                        print_diff(self.tcx, body_mut_ref, def_id.into());
-                        print_mir_graph(self.tcx, body_mut_ref, def_id.into());
+                        print_diff(self.tcx, &body, def_id);
+                        print_mir_graph(self.tcx, &body, def_id);
                     }
 
                     self.ssa_places_mapping
-                        .insert(def_id, passrunner.original_locals_map.clone());
-                    // rap_debug!("ssa_places_mapping: {:?}", self.ssa_places_mapping);
-                    // Build and store the constraint graph
-                    self.build_constraintgraph(body_mut_ref, def_id);
-                    // Visit for call graph construction
-                    let mut call_graph_visitor =
-                        CallGraphVisitor::new(self.tcx, def_id, body_mut_ref, &mut self.callgraph);
-                    call_graph_visitor.visit();
+                        .insert(def_id, passrunner.original_locals_map);
+                    // The constraint and call graphs retain references into this MIR.
+                    let body_ref = self.tcx.arena.alloc(body);
+                    self.build_constraintgraph(body_ref, def_id);
+                    CallGraphVisitor::new(self.tcx, def_id, body_ref, &mut self.callgraph).visit();
                 }
             }
         }
@@ -316,71 +294,24 @@ where
         &mut self,
         def_id: DefId,
     ) -> Option<PathConstraint<'tcx>> {
-        if self.tcx.is_mir_available(def_id) {
-            let mut body = self.tcx.optimized_mir(def_id).clone();
-            let body_mut_ref = unsafe { &mut *(&mut body as *mut Body<'tcx>) };
-
-            let mut cg: ConstraintGraph<'tcx, T> =
-                ConstraintGraph::new_without_ssa(body_mut_ref, self.tcx, def_id);
-            let mut graph = MopGraph::new(self.tcx, def_id);
-            graph.find_scc();
-            let paths: Vec<Vec<usize>> = graph.get_all_branch_sub_blocks_paths();
-            let result = cg.start_analyze_path_constraints(body_mut_ref, &paths);
-            rap_debug!(
-                "Paths for function {}: {:?}",
-                self.tcx.def_path_str(def_id),
-                paths
-            );
-            let switchbbs = cg.switchbbs.clone();
-            rap_debug!(
-                "Switch basicblocks for function {}: {:?}",
-                self.tcx.def_path_str(def_id),
-                switchbbs
-            );
-            rap_debug!(
-                "Path Constraints Analysis Result for function {}: {:?}",
-                self.tcx.def_path_str(def_id),
-                result
-            );
-            self.path_constraints.insert(def_id, result.clone());
-            Some(result)
-        } else {
-            None
+        if !self.tcx.is_mir_available(def_id) {
+            return None;
         }
+        let body = self.tcx.optimized_mir(def_id);
+        let paths = PathAnalyzer::new(self.tcx, self.debug).analyze(def_id)?;
+        let mut graph = ConstraintGraph::<T>::new_without_ssa(body, self.tcx, def_id);
+        let result = graph.start_analyze_path_constraints(body, &paths.to_vecs());
+        self.path_constraints.insert(def_id, result.clone());
+        Some(result)
     }
+
     pub fn start_path_constraints_analysis(&mut self) {
         for local_def_id in self.tcx.iter_local_def_id() {
-            if matches!(self.tcx.def_kind(local_def_id), DefKind::Fn) {
-                let def_id = local_def_id.to_def_id();
-
-                if self.tcx.is_mir_available(def_id) {
-                    let mut body = self.tcx.optimized_mir(def_id).clone();
-                    let body_mut_ref = unsafe { &mut *(&mut body as *mut Body<'tcx>) };
-
-                    let mut cg: ConstraintGraph<'tcx, T> =
-                        ConstraintGraph::new_without_ssa(body_mut_ref, self.tcx, def_id);
-                    let mut graph = MopGraph::new(self.tcx, def_id);
-                    graph.find_scc();
-                    let paths: Vec<Vec<usize>> = graph.get_all_branch_sub_blocks_paths();
-                    let result = cg.start_analyze_path_constraints(body_mut_ref, &paths);
-                    rap_debug!(
-                        "Paths for function {}: {:?}",
-                        self.tcx.def_path_str(def_id),
-                        paths
-                    );
-                    let switchbbs = cg.switchbbs.clone();
-                    rap_debug!(
-                        "Switch basicblocks for function {}: {:?}",
-                        self.tcx.def_path_str(def_id),
-                        switchbbs
-                    );
-                    rap_debug!(
-                        "Path Constraints Analysis Result for function {}: {:?}",
-                        self.tcx.def_path_str(def_id),
-                        result
-                    );
-                    self.path_constraints.insert(def_id, result);
-                }
+            if matches!(
+                self.tcx.def_kind(local_def_id),
+                DefKind::Fn | DefKind::AssocFn
+            ) {
+                self.start_path_constraints_analysis_for_defid(local_def_id.to_def_id());
             }
         }
     }

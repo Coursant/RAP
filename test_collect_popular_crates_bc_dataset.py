@@ -178,7 +178,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
         calls = []
 
         def fake_run(cmd, **kwargs):
-            calls.append((cmd, kwargs["env"]["RAP_RECURSIVE"]))
+            calls.append((cmd, kwargs["env"]["RAPX_RECURSIVE"]))
             if cmd[:2] == ["cargo", "+stable"]:
                 return subprocess.CompletedProcess(cmd, 0, stdout="ok-stable")
             return subprocess.CompletedProcess(cmd, 1, stdout="failed")
@@ -206,13 +206,13 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
         self.assertEqual(used_toolchain, "stable")
         self.assertEqual(rap_recursive, "shallow")
         self.assertGreaterEqual(elapsed_sec, 0.0)
-        self.assertEqual(last_attempt_command, "cargo +stable rapx -bounds-db")
+        self.assertEqual(last_attempt_command, "cargo +stable rapx bounds-db")
         self.assertEqual(log_tail, "ok-stable")
-        self.assertIn("$ cargo +1.71.0 rapx -bounds-db", output)
-        self.assertIn("$ cargo +stable rapx -bounds-db", output)
-        self.assertEqual(calls[0][0], ["cargo", "+1.71.0", "rapx", "-bounds-db"])
+        self.assertIn("$ cargo +1.71.0 rapx bounds-db", output)
+        self.assertIn("$ cargo +stable rapx bounds-db", output)
+        self.assertEqual(calls[0][0], ["cargo", "+1.71.0", "rapx", "bounds-db"])
         self.assertEqual(calls[0][1], "shallow")
-        self.assertEqual(calls[1][0], ["cargo", "+stable", "rapx", "-bounds-db"])
+        self.assertEqual(calls[1][0], ["cargo", "+stable", "rapx", "bounds-db"])
 
     def test_extract_reserved_markers_reads_llvm_reserved_records(self) -> None:
         payload = {
@@ -346,11 +346,11 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                 if crate_dir.name.startswith("quote-"):
                     return (
                         False,
-                        "$ cargo +stable rapx -bounds-db\n# RAP_RECURSIVE=none\nerror line 1\nerror line 2\n",
+                        "$ cargo +stable rapx bounds-db\n# RAPX_RECURSIVE=none\nerror line 1\nerror line 2\n",
                         "none",
                         0.123,
                         "none",
-                        "cargo +stable rapx -bounds-db",
+                        "cargo +stable rapx bounds-db",
                         "error line 1\nerror line 2",
                     )
                 return (
@@ -359,7 +359,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                     "nightly-2025-12-06",
                     0.456,
                     "none",
-                    "cargo +nightly-2025-12-06 rapx -bounds-db",
+                    "cargo +nightly-2025-12-06 rapx bounds-db",
                     "rapx ok",
                 )
 
@@ -426,7 +426,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
             self.assertIn("quote              1.0.39", run_report)
             self.assertIn("Failures Detail", run_report)
             self.assertIn("quote@1.0.39 status=rapx_failed", run_report)
-            self.assertIn("last_cmd=cargo +stable rapx -bounds-db", run_report)
+            self.assertIn("last_cmd=cargo +stable rapx bounds-db", run_report)
             self.assertIn("error line 1", run_report)
             self.assertIn("error line 2", run_report)
 
@@ -444,7 +444,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                 quote_status["removed_target_dir"],
                 str(output_dir / "sources" / "quote-1.0.39" / "target"),
             )
-            self.assertEqual(quote_status["last_attempt_command"], "cargo +stable rapx -bounds-db")
+            self.assertEqual(quote_status["last_attempt_command"], "cargo +stable rapx bounds-db")
             self.assertEqual(quote_status["log_tail"], "error line 1\nerror line 2")
             self.assertNotIn("bc_count", quote_status)
 
@@ -481,7 +481,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                             "none",
                             0.1,
                             "none",
-                            "cargo rapx -bounds-db",
+                            "cargo rapx bounds-db",
                             "rapx failed",
                         ),
                     ):
@@ -554,7 +554,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                         "nightly-2025-12-06",
                         0.2,
                         "none",
-                        "cargo +nightly-2025-12-06 rapx -bounds-db",
+                        "cargo +nightly-2025-12-06 rapx bounds-db",
                         "rapx ok",
                     ),
                 ):
@@ -631,7 +631,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                     "nightly-2025-12-06",
                     0.2,
                     "none",
-                    "cargo +nightly-2025-12-06 rapx -bounds-db",
+                    "cargo +nightly-2025-12-06 rapx bounds-db",
                     "rapx ok",
                 ),
             ):
@@ -727,7 +727,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                     "none",
                     0.2,
                     "none",
-                    "cargo rapx -bounds-db",
+                    "cargo rapx bounds-db",
                     "cargo failed",
                 ),
             ):
@@ -795,7 +795,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                     "nightly-2025-12-06",
                     0.2,
                     "none",
-                    "cargo +nightly-2025-12-06 rapx -bounds-db",
+                    "cargo +nightly-2025-12-06 rapx bounds-db",
                     "cargo finished",
                 ),
             ):
@@ -845,7 +845,7 @@ class CollectPopularCratesDatasetTests(unittest.TestCase):
                     "nightly-2025-12-06",
                     0.2,
                     "none",
-                    "cargo +nightly-2025-12-06 rapx -bounds-db",
+                    "cargo +nightly-2025-12-06 rapx bounds-db",
                     "cargo finished",
                 ),
             ):

@@ -70,14 +70,14 @@ while true; do
     
     echo "Running test: $test_name"
     echo "Directory: $selected_dir"
-    echo "Command: cargo rapx -range=print_mir"
+    echo "Command: cargo rapx analyze range --remove-const --debug"
     echo "Command: cargo rapx -dotmir"
 
     echo "========================================"
 
     (
         cd "$selected_dir" || exit
-        cargo rapx -range=print_mir 
+        cargo rapx analyze range --remove-const --debug
         
         echo "Generating PNGs from DOT files..."
         count=0

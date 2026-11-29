@@ -6,17 +6,16 @@
 #![allow(non_snake_case)]
 use rust_intervals::NothingBetween;
 
-use crate::analysis::core::range_analysis::domain::ConstraintGraph::ConstraintGraph;
-use crate::analysis::core::range_analysis::domain::SymbolicExpr::{
+use crate::analysis::remove_const_range::domain::ConstraintGraph::ConstraintGraph;
+use crate::analysis::remove_const_range::domain::SymbolicExpr::{
     BasicInterval, IntervalType, IntervalTypeTrait, SymbExpr, SymbInterval,
 };
-use crate::analysis::core::range_analysis::{Range, RangeType};
+use crate::analysis::remove_const_range::{Range, RangeType};
+use crate::compat::FxHashMap;
 use crate::{rap_debug, rap_trace};
-use num_traits::{Bounded, CheckedAdd, CheckedSub, One, ToPrimitive, Zero, ops};
+use num_traits::{Bounded, CheckedAdd, CheckedMul, CheckedSub, One, ToPrimitive, Zero, ops};
 use rustc_abi::Size;
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::coverage::Op;
 use rustc_middle::mir::{
     BasicBlock, BinOp, BorrowKind, CastKind, Const, Local, LocalDecl, Operand, Place, Rvalue,
     Statement, StatementKind, Terminator, UnOp,
@@ -93,6 +92,7 @@ pub trait IntervalArithmetic:
     + Copy
     + One
     + CheckedAdd
+    + CheckedMul
     + CheckedSub
     + Add<Output = Self>
     + Sub<Output = Self>
@@ -434,8 +434,7 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> CallOp<'tcx, T> {
                             Range::new(T::min_value(), T::max_value(), RangeType::Regular)
                         };
                     }
-                    Some(Operand::Constant(c)) => {}
-                    None => {}
+                    Some(Operand::Constant(_) | Operand::RuntimeChecks(_)) | None => {}
                 }
                 rap_trace!(
                     "len() detected on place {:?}, returning its range: {:?}",
@@ -451,8 +450,7 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> CallOp<'tcx, T> {
                     Some(Operand::Copy(place)) | Some(Operand::Move(place)) => {
                         result = caller_vars[place].get_range().clone();
                     }
-                    Some(Operand::Constant(c)) => {}
-                    None => {}
+                    Some(Operand::Constant(_) | Operand::RuntimeChecks(_)) | None => {}
                 }
 
                 rap_trace!(
@@ -469,8 +467,7 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> CallOp<'tcx, T> {
                     Some(Operand::Copy(place)) | Some(Operand::Move(place)) => {
                         result = caller_vars[place].get_range().clone();
                     }
-                    Some(Operand::Constant(c)) => {}
-                    None => {}
+                    Some(Operand::Constant(_) | Operand::RuntimeChecks(_)) | None => {}
                 }
 
                 rap_trace!(
@@ -530,6 +527,7 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> CallOp<'tcx, T> {
                                 }
                             }
                         }
+                        Operand::RuntimeChecks(_) => {}
                         Operand::Constant(const_operand) => {
                             rap_debug!(
                                 "constant argument {:?} to callee {:?}",
@@ -884,7 +882,7 @@ impl<'tcx, T: IntervalArithmetic + ConstConvert + Debug> BinaryOp<'tcx, T> {
         }
         let mut result = Range::default(T::min_value());
         match &self.inst.kind {
-            StatementKind::Assign(box (place, rvalue)) => match rvalue {
+            StatementKind::Assign(assignment) => match &assignment.1 {
                 Rvalue::BinaryOp(binop, _) => match binop {
                     BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => {
                         result = op1.add(&op2);

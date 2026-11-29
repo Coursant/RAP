@@ -12,7 +12,7 @@ use rustc_middle::mir::{BinOp, UnOp};
 use std::ops::{Add, Mul, Sub};
 
 use crate::{
-    analysis::core::range_analysis::{
+    analysis::remove_const_range::{
         Range, RangeType,
         domain::SymbolicExpr::{IntervalTypeTrait, SymbExpr},
     },
@@ -197,24 +197,19 @@ where
     }
 
     pub fn mul(&self, other: &Range<'tcx, T>) -> Range<'tcx, T> {
-        let candidates = vec![
-            (
-                self.get_lower() * other.get_lower(),
-                self.lower_expr.mul(&other.lower_expr),
-            ),
-            (
-                self.get_lower() * other.get_upper(),
-                self.lower_expr.mul(&other.upper_expr),
-            ),
-            (
-                self.get_upper() * other.get_lower(),
-                self.upper_expr.mul(&other.lower_expr),
-            ),
-            (
-                self.get_upper() * other.get_upper(),
-                self.upper_expr.mul(&other.upper_expr),
-            ),
+        let bounds = [
+            (self.lower, &self.lower_expr, other.lower, &other.lower_expr),
+            (self.lower, &self.lower_expr, other.upper, &other.upper_expr),
+            (self.upper, &self.upper_expr, other.lower, &other.lower_expr),
+            (self.upper, &self.upper_expr, other.upper, &other.upper_expr),
         ];
+        let mut candidates = Vec::with_capacity(bounds.len());
+        for (lhs, lhs_expr, rhs, rhs_expr) in bounds {
+            let Some(value) = lhs.checked_mul(&rhs) else {
+                return Range::new(T::min_value(), T::max_value(), RangeType::Regular);
+            };
+            candidates.push((value, lhs_expr.mul(rhs_expr)));
+        }
 
         let (min_val, min_expr) = candidates
             .iter()

@@ -3,16 +3,16 @@
 #![allow(dead_code)]
 pub mod default;
 pub mod domain;
-use crate::analysis::core::range_analysis::domain::SymbolicExpr::SymbExpr;
+use crate::analysis::remove_const_range::domain::SymbolicExpr::SymbExpr;
+use crate::compat::FxHashMap;
 use crate::{
     analysis::{
         Analysis,
-        core::range_analysis::domain::domain::{ConstConvert, IntervalArithmetic},
+        remove_const_range::domain::domain::{ConstConvert, IntervalArithmetic},
     },
-    utils::source::get_fn_name_byid,
+    util::source::get_fn_name_byid,
 };
 use once_cell::sync::Lazy;
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BinOp, Place};
 

@@ -2,6 +2,7 @@
 #![allow(unused_variables)]
 #![allow(dead_code)]
 
+use crate::compat::MirTerminatorExt as _;
 use rustc_data_structures::graph::dominators::Dominators;
 use rustc_data_structures::graph::{Predecessors, dominators};
 use rustc_driver::args;
@@ -118,7 +119,8 @@ impl<'tcx> SSATransformer<'tcx> {
         for (bb, block_data) in body.basic_blocks.iter_enumerated() {
             for statement in &block_data.statements {
                 match &statement.kind {
-                    StatementKind::Assign(box (place, _)) => {
+                    StatementKind::Assign(assignment) => {
+                        let (place, _) = &**assignment;
                         if let Some(local) = place.as_local() {
                             if local.as_u32() == 0 {
                                 continue; // Skip the return place
@@ -129,7 +131,8 @@ impl<'tcx> SSATransformer<'tcx> {
                     _ => {}
                 }
             }
-            if let Some(terminator) = &block_data.terminator {
+            {
+                let terminator = block_data.rapx_terminator();
                 match &terminator.kind {
                     TerminatorKind::Call { destination, .. } => {
                         if let Some(local) = destination.as_local() {
@@ -205,7 +208,8 @@ impl<'tcx> SSATransformer<'tcx> {
 
         for (bb, data) in body.basic_blocks.iter_enumerated() {
             for stmt in &data.statements {
-                if let StatementKind::Assign(box (place, _)) = &stmt.kind {
+                if let StatementKind::Assign(assignment) = &stmt.kind {
+                    let (place, _) = &**assignment;
                     let local = place.local;
                     if local.as_u32() == 0 {
                         continue; // Skip the return place
@@ -287,9 +291,10 @@ impl<'tcx> SSATransformer<'tcx> {
     }
 
     pub fn is_phi_statement(&self, statement: &Statement<'tcx>) -> bool {
-        if let StatementKind::Assign(box (_, rvalue)) = &statement.kind {
-            if let Rvalue::Aggregate(box aggregate_kind, _) = rvalue {
-                if let AggregateKind::Adt(def_id, ..) = aggregate_kind {
+        if let StatementKind::Assign(assignment) = &statement.kind {
+            let (_, rvalue) = &**assignment;
+            if let Rvalue::Aggregate(aggregate_kind, _) = rvalue {
+                if let AggregateKind::Adt(def_id, ..) = &**aggregate_kind {
                     return *def_id == self.phi_def_id;
                 }
             }
@@ -298,9 +303,10 @@ impl<'tcx> SSATransformer<'tcx> {
     }
 
     pub fn is_essa_statement(&self, statement: &Statement<'tcx>) -> bool {
-        if let StatementKind::Assign(box (_, rvalue)) = &statement.kind {
-            if let Rvalue::Aggregate(box aggregate_kind, _) = rvalue {
-                if let AggregateKind::Adt(def_id, ..) = aggregate_kind {
+        if let StatementKind::Assign(assignment) = &statement.kind {
+            let (_, rvalue) = &**assignment;
+            if let Rvalue::Aggregate(aggregate_kind, _) = rvalue {
+                if let AggregateKind::Adt(def_id, ..) = &**aggregate_kind {
                     return *def_id == self.essa_def_id;
                 }
             }
@@ -312,25 +318,17 @@ impl<'tcx> SSATransformer<'tcx> {
             return None;
         }
 
-        if let StatementKind::Assign(box (_, Rvalue::Aggregate(_, operands))) = &statement.kind {
-            if let Some(last_op) = operands.into_iter().last() {
-                if let Operand::Constant(box ConstOperand { const_: c, .. }) = last_op {
-                    if let Some(val) = self.try_const_to_usize(c) {
-                        return Some(BasicBlock::from_usize(val as usize));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn try_const_to_usize(&self, c: &Const<'tcx>) -> Option<u64> {
-        if let Some(scalar_int) = c.try_to_scalar_int() {
-            let size = scalar_int.size();
-            if let Ok(bits) = scalar_int.try_to_bits(size) {
-                return Some(bits as u64);
-            }
-        }
-        None
+        let StatementKind::Assign(assignment) = &statement.kind else {
+            return None;
+        };
+        let (_, Rvalue::Aggregate(_, operands)) = &**assignment else {
+            return None;
+        };
+        let Some(Operand::Constant(operand)) = operands.iter().last() else {
+            return None;
+        };
+        let scalar = operand.const_.try_to_scalar_int()?;
+        let block = usize::try_from(scalar.to_bits_unchecked()).ok()?;
+        Some(BasicBlock::from_usize(block))
     }
 }

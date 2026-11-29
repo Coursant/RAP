@@ -2,11 +2,11 @@
 
 ## 1. 背景与目标
 
-本次对话围绕 `collect_popular_crates_bc_dataset.py` 和 `rapx -bounds-db` 展开，目标是把现有的原型脚本扩展成一套可用于实验的批量化工具链，用于扫描 Rust 热门库中的 bounds check，并收集这些 bounds check 在 LLVM 中是否被保留/优化消除的情况。
+本次对话围绕 `collect_popular_crates_bc_dataset.py` 和 `rapx bounds-db` 展开，目标是把现有的原型脚本扩展成一套可用于实验的批量化工具链，用于扫描 Rust 热门库中的 bounds check，并收集这些 bounds check 在 LLVM 中是否被保留/优化消除的情况。
 
 核心要求包括：
 
-- 基于现有 `rapx -bounds-db` 输出，不重构单条 bounds check 的核心字段。
+- 基于现有 `rapx bounds-db` 输出，不重构单条 bounds check 的核心字段。
 - 支持批量实验，面向前 1000 个热门 crate 或给定 crate 列表。
 - 结果以 JSON 形式持久化，不再以 JSONL 作为主输出。
 - 支持在线模式与离线模式。
@@ -33,7 +33,7 @@
   - 正确读取 `llvm.reserved.records`
   - 支持按嵌套的 `location.file` / `location.line` 匹配
   - 生成 `llvm_reserved_matched` 与 `llvm_retained`
-- 对 workspace crate 默认设置 `RAP_RECURSIVE=shallow`
+- 对 workspace crate 默认设置 `RAPX_RECURSIVE=shallow`
 - 增加 toolchain fallback 过程记录
 - 增加每个 crate 的独立状态 JSON 与日志文件
 
@@ -252,7 +252,7 @@
 - 可按下载量分页抓取热门 crate
 - 可固化快照
 - 下载源码到 `sources/`
-- 运行 `rapx -bounds-db`
+- 运行 `rapx bounds-db`
 - 落盘 JSON 数据集和运行报告
 
 ### 3.2 固定列表模式
@@ -344,7 +344,7 @@ python3 extract_bc_function_testcases.py \
 - 热门 crate 拉取支持分页
 - 网络失败时仍会落盘 `dataset_index.json` 与独立运行报告
 - `run_rapx()` 的 toolchain fallback 逻辑
-- workspace crate 默认使用 `RAP_RECURSIVE=shallow`
+- workspace crate 默认使用 `RAPX_RECURSIVE=shallow`
 - 能正确读取 `llvm.reserved.records`
 - 能按 nested `location` 匹配 LLVM 记录
 - 能正确生成 `bounds_checks_dataset.json`
@@ -408,11 +408,11 @@ python3 -m py_compile collect_popular_crates_bc_dataset.py extract_bc_function_t
 
 这个方向是正确的，因为它直接降低了实验排障成本。
 
-### 5.3 保持 `rapx -bounds-db` 字段稳定
+### 5.3 保持 `rapx bounds-db` 字段稳定
 
 整个过程都遵循了一个约束：
 
-- 不重构 `rapx -bounds-db` 单条 bounds check 的核心字段
+- 不重构 `rapx bounds-db` 单条 bounds check 的核心字段
 
 所有新增信息都放在聚合层、状态层或报告层，不去破坏原始数据形状。这个约束使得后续若要与已有数据或已有分析脚本兼容，成本更低。
 
@@ -487,7 +487,7 @@ python3 -m py_compile collect_popular_crates_bc_dataset.py extract_bc_function_t
 - trait 默认方法提取
 - 必要的 enclosing module / impl skeleton 生成
 - 原 crate 内部 helper item 的依赖闭包收集
-- 对生成 testcase 再运行 `rapx -bounds-db` 验证 bounds check 是否仍可复现
+- 对生成 testcase 再运行 `rapx bounds-db` 验证 bounds check 是否仍可复现
 
 ---
 

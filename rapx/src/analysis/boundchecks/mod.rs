@@ -1,8 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
-    env,
     fs::{self, File},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
 
@@ -14,8 +13,20 @@ use rustc_middle::{
     ty::{Ty, TyCtxt, TyKind},
 };
 
-use crate::analysis::{core::callgraph::default::CallGraphAnalyzer, utils::fn_info::check_safety};
-use crate::utils::log::{span_to_filename, span_to_line_number};
+use crate::analysis::callgraph::default::{CallGraphAnalyzer, CallMap};
+use crate::compat::MirTerminatorExt as _;
+use crate::util::{
+    mir_scan::get_fn_safety,
+    span::{span_to_filename, span_to_line_number},
+};
+
+fn check_safety(tcx: TyCtxt<'_>, def_id: rustc_hir::def_id::DefId) -> Safety {
+    if matches!(tcx.def_kind(def_id), DefKind::Fn | DefKind::AssocFn) {
+        get_fn_safety(tcx, def_id)
+    } else {
+        Safety::Safe
+    }
+}
 
 #[derive(Serialize)]
 pub struct BoundsChecksDatabase {
@@ -107,13 +118,7 @@ pub fn dump_bounds_assert_database<'tcx>(
 fn collect_bounds_checks_in_body<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &'tcx Body<'tcx>,
-    callers_map: &HashMap<
-        rustc_hir::def_id::DefId,
-        Vec<(
-            rustc_hir::def_id::DefId,
-            Option<&'tcx rustc_middle::mir::Terminator<'tcx>>,
-        )>,
-    >,
+    callers_map: &CallMap<'tcx>,
     output: &mut Vec<BoundsCheckRecord>,
 ) {
     let def_id = body.source.def_id();
@@ -121,9 +126,9 @@ fn collect_bounds_checks_in_body<'tcx>(
     let is_unsafe_fn = check_safety(tcx, def_id) == Safety::Unsafe;
 
     for (bb_idx, bb_data) in body.basic_blocks.iter_enumerated() {
-        if let TerminatorKind::Assert { msg, .. } = &bb_data.terminator().kind {
+        if let TerminatorKind::Assert { msg, .. } = &bb_data.rapx_terminator().kind {
             if let AssertKind::BoundsCheck { len, index } = &**msg {
-                let span = bb_data.terminator().source_info.span;
+                let span = bb_data.rapx_terminator().source_info.span;
                 let file = span_to_filename(span);
                 let line = span_to_line_number(span);
                 let local_scope_safety = if is_unsafe_fn { "Unsafe" } else { "Safe" }.to_string();
@@ -194,13 +199,7 @@ fn classify_bounds_ty(tcx: TyCtxt<'_>, ty: Ty<'_>) -> String {
 
 fn build_callers<'tcx>(
     tcx: TyCtxt<'tcx>,
-    callers_map: &HashMap<
-        rustc_hir::def_id::DefId,
-        Vec<(
-            rustc_hir::def_id::DefId,
-            Option<&'tcx rustc_middle::mir::Terminator<'tcx>>,
-        )>,
-    >,
+    callers_map: &CallMap<'tcx>,
     def_id: rustc_hir::def_id::DefId,
 ) -> Vec<CallerInfo> {
     callers_map
@@ -264,11 +263,9 @@ fn span_contains(outer: rustc_span::Span, inner: rustc_span::Span) -> bool {
 
 fn build_llvm_reserved_from_release_asm(records: &[BoundsCheckRecord]) -> serde_json::Value {
     const BOUNDS_PANIC_SYMBOLS: [&str; 2] = ["panic_bounds_check", "slice_index_len_fail"];
-    match generate_release_llvm_ir_in_current_crate()
-        .and_then(|_| find_release_llvm_ir_files())
-        .and_then(|files| {
-            extract_retained_bounds_lines_from_llvm_ir_files(files, &BOUNDS_PANIC_SYMBOLS)
-        }) {
+    match read_release_llvm_ir()
+        .map(|ir| extract_retained_bounds_lines_from_llvm_ir(&ir, &BOUNDS_PANIC_SYMBOLS))
+    {
         Ok(retained_lines) => {
             let llvm_records = records
                 .iter()
@@ -295,15 +292,31 @@ fn build_llvm_reserved_from_release_asm(records: &[BoundsCheckRecord]) -> serde_
     }
 }
 
-fn generate_release_llvm_ir_in_current_crate() -> std::io::Result<()> {
+fn read_release_llvm_ir() -> std::io::Result<String> {
+    let temp_dir =
+        std::env::temp_dir().join(format!("rapx-bounds-{:032x}", rand::random::<u128>()));
+    fs::create_dir(&temp_dir)?;
+    let ir_path = temp_dir.join("bounds.ll");
+    let result =
+        generate_release_llvm_ir(&temp_dir, &ir_path).and_then(|()| fs::read_to_string(&ir_path));
+    let _ = fs::remove_dir_all(&temp_dir);
+    result
+}
+
+fn generate_release_llvm_ir(temp_dir: &Path, ir_path: &Path) -> std::io::Result<()> {
+    let mut emit_arg = std::ffi::OsString::from("--emit=llvm-ir=");
+    emit_arg.push(ir_path);
     let output = Command::new("cargo")
         .arg("rustc")
         .arg("--release")
+        .arg("--target-dir")
+        .arg(temp_dir.join("target"))
+        .env("CARGO_BUILD_BUILD_DIR", temp_dir.join("build"))
         .arg("--")
         .arg("-Cdebuginfo=1")
-        .arg("--emit=llvm-ir")
+        .arg(emit_arg)
         .env_remove("RUSTC_WRAPPER")
-        .env_remove("RAP_ARGS")
+        .env_remove("RAPXFLAGS")
         .output()?;
     if output.status.success() {
         Ok(())
@@ -323,45 +336,6 @@ fn generate_release_llvm_ir_in_current_crate() -> std::io::Result<()> {
             output.status, stderr_tail
         )))
     }
-}
-
-fn find_release_llvm_ir_files() -> std::io::Result<Vec<PathBuf>> {
-    let target_dir = match env::var("CARGO_TARGET_DIR") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => env::current_dir()?.join("target"),
-    };
-    let deps_dir = target_dir.join("release").join("deps");
-    let mut files = vec![];
-    for entry in fs::read_dir(deps_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("ll") {
-            files.push(path);
-        }
-    }
-    if files.is_empty() {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no LLVM IR (*.ll) files found in target/release/deps",
-        ))
-    } else {
-        Ok(files)
-    }
-}
-
-fn extract_retained_bounds_lines_from_llvm_ir_files(
-    llvm_ir_files: Vec<PathBuf>,
-    panic_patterns: &[&str],
-) -> std::io::Result<HashSet<usize>> {
-    let mut retained_lines = HashSet::new();
-    for path in llvm_ir_files {
-        let content = fs::read_to_string(path)?;
-        retained_lines.extend(extract_retained_bounds_lines_from_llvm_ir(
-            &content,
-            panic_patterns,
-        ));
-    }
-    Ok(retained_lines)
 }
 
 fn extract_retained_bounds_lines_from_llvm_ir(

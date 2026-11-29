@@ -7,17 +7,19 @@
 #![allow(unused)]
 
 use super::domain::*;
-use crate::analysis::core::range_analysis::{Range, RangeType};
+use crate::analysis::remove_const_range::{Range, RangeType};
+use crate::compat::MirTerminatorExt as _;
 
-use crate::analysis::core::range_analysis::domain::SymbolicExpr::*;
+use crate::analysis::remove_const_range::domain::SymbolicExpr::*;
 use crate::rap_debug;
 use crate::rap_info;
 use crate::rap_trace;
 use num_traits::Bounded;
 use once_cell::sync::{Lazy, OnceCell};
 // use rand::Rng;
+use crate::compat::FxHashMap;
+use crate::compat::Spanned;
 use rustc_abi::FieldIdx;
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_hir::{def, def_id::DefId};
 use rustc_index::IndexVec;
@@ -27,7 +29,6 @@ use rustc_middle::{
     mir::*,
     ty::{self, ScalarInt, TyCtxt, print},
 };
-use rustc_span::source_map::Spanned;
 use rustc_span::sym::var;
 
 use core::borrow;
@@ -426,7 +427,7 @@ where
 
                 // Return the field's type as the result of this match arm.
                 // (The "let field_ty =" is removed from this line)
-                field_def.ty(self.tcx, substs)
+                crate::util::mir_utils::field_ty(self.tcx, field_def, substs)
             }
             _ => {
                 panic!("get_field_place expected an ADT, but found {:?}", adt_ty);
@@ -730,6 +731,7 @@ where
         };
 
         match rhs {
+            Operand::RuntimeChecks(_) => None,
             Operand::Constant(c) => {
                 let value = Self::convert_const(&c.const_)?;
                 let range = Self::essa_const_range(source, value, cmp_op);
@@ -899,7 +901,7 @@ where
             for statement in block_data.statements.iter() {
                 self.build_operations(statement, block, body);
             }
-            self.build_terminator(block, block_data.terminator.as_ref().unwrap());
+            self.build_terminator(block, block_data.rapx_terminator());
         }
         // self.postprocess_defmap();
         self.resolve_all_symexpr();
@@ -913,14 +915,15 @@ where
     pub fn build_value_maps(&mut self, body: &'tcx Body<'tcx>) {
         for bb in body.basic_blocks.indices() {
             let block_data = &body[bb];
-            if let Some(terminator) = &block_data.terminator {
+            {
+                let terminator = block_data.rapx_terminator();
                 match &terminator.kind {
                     TerminatorKind::SwitchInt { discr, targets } => {
                         if targets.iter().count() == 1 {
                             self.build_value_branch_map(body, discr, targets, bb, block_data);
                         }
                     }
-                    TerminatorKind::Goto { target } => {
+                    TerminatorKind::Goto { target, .. } => {
                         // self.build_value_goto_map(block_index, *target);
                     }
                     _ => {
@@ -948,7 +951,8 @@ where
             let data = &body.basic_blocks[current_block];
 
             for stmt in data.statements.iter().rev() {
-                if let StatementKind::Assign(box (lhs, rvalue)) = &stmt.kind {
+                if let StatementKind::Assign(assignment) = &stmt.kind {
+                    let (lhs, rvalue) = &**assignment;
                     if lhs.local == target_local {
                         rap_debug!(
                             "Tracing source for {:?} in block {:?} {:?}\n",
@@ -957,7 +961,7 @@ where
                             rvalue
                         );
                         return match rvalue {
-                            Rvalue::Use(op) => Some(op),
+                            Rvalue::Use(op, ..) => Some(op),
 
                             _ => None,
                         };
@@ -1024,28 +1028,14 @@ where
                 match (const_op1, const_op2) {
                     (Some(c1), Some(c2)) => {}
                     (Some(c), None) | (None, Some(c)) => {
-                        let const_in_left: bool;
-                        let variable: &'tcx Place<'tcx>;
-                        if const_op1.is_some() {
-                            const_in_left = true;
-                            variable = match op2 {
-                                Operand::Copy(p) | Operand::Move(p) => p,
-                                _ => panic!("Expected a place"),
-                            };
-                        } else {
-                            const_in_left = false;
-                            variable = match op1 {
-                                Operand::Copy(p) | Operand::Move(p) => p,
-                                _ => panic!("Expected a place"),
-                            };
-                        }
-
-                        // self.add_varnode(variable);
-                        rap_trace!("add_vbm_varnode{:?}\n", variable.clone());
-
-                        let value = Self::convert_const(&c.const_).unwrap();
-                        let const_range =
-                            Range::new(value.clone(), value.clone(), RangeType::Unknown);
+                        let const_in_left = const_op1.is_some();
+                        let variable = if const_in_left { op2 } else { op1 };
+                        let (Operand::Copy(variable) | Operand::Move(variable)) = variable else {
+                            return;
+                        };
+                        let Some(value) = Self::convert_const(&c.const_) else {
+                            return;
+                        };
 
                         rap_trace!("cmp_op {:?}\n", cmp_op);
                         rap_trace!("const_in_left {:?}\n", const_in_left);
@@ -1084,13 +1074,11 @@ where
                     (None, None) => {
                         let CR = Range::new(T::min_value(), T::max_value(), RangeType::Unknown);
 
-                        let p1 = match op1 {
-                            Operand::Copy(p) | Operand::Move(p) => p,
-                            _ => panic!("Expected a place"),
+                        let (Operand::Copy(p1) | Operand::Move(p1)) = op1 else {
+                            return;
                         };
-                        let p2 = match op2 {
-                            Operand::Copy(p) | Operand::Move(p) => p,
-                            _ => panic!("Expected a place"),
+                        let (Operand::Copy(p2) | Operand::Move(p2)) = op2 else {
+                            return;
                         };
                         let target_vec = targets.all_targets();
                         // self.add_varnode(&p1);
@@ -1098,10 +1086,15 @@ where
 
                         // self.add_varnode(&p2);
                         rap_trace!("add_vbm_varnode{:?}\n", p2.clone());
-                        let flipped_cmp_op = Self::flipped_binop(cmp_op).unwrap();
-                        let reversed_cmp_op = Self::reverse_binop(cmp_op).unwrap();
-                        let reversed_flippedd_cmp_op =
-                            Self::flipped_binop(reversed_cmp_op).unwrap();
+                        let (Some(flipped_cmp_op), Some(reversed_cmp_op)) =
+                            (Self::flipped_binop(cmp_op), Self::reverse_binop(cmp_op))
+                        else {
+                            return;
+                        };
+                        let Some(reversed_flipped_cmp_op) = Self::flipped_binop(reversed_cmp_op)
+                        else {
+                            return;
+                        };
                         let STOp1 = IntervalType::Symb(SymbInterval::new(CR.clone(), p2, cmp_op));
                         let SFOp1 =
                             IntervalType::Symb(SymbInterval::new(CR.clone(), p2, flipped_cmp_op));
@@ -1110,7 +1103,7 @@ where
                         let SFOp2 = IntervalType::Symb(SymbInterval::new(
                             CR.clone(),
                             p1,
-                            reversed_flippedd_cmp_op,
+                            reversed_flipped_cmp_op,
                         ));
                         rap_trace!("SFOp1{:?}\n", SFOp1);
                         rap_trace!("SFOp2{:?}\n", SFOp2);
@@ -1172,9 +1165,10 @@ where
         switch_block: &'tcx BasicBlockData<'tcx>,
     ) -> Option<(&'tcx Operand<'tcx>, &'tcx Operand<'tcx>, BinOp)> {
         for stmt in &switch_block.statements {
-            if let StatementKind::Assign(box (lhs, Rvalue::BinaryOp(bin_op, box (op1, op2)))) =
-                &stmt.kind
+            if let StatementKind::Assign(assignment) = &stmt.kind
+                && let (lhs, Rvalue::BinaryOp(bin_op, operands)) = &**assignment
             {
+                let (op1, op2) = &**operands;
                 if lhs == place {
                     let mut return_op1: &Operand<'tcx> = &op1;
                     let mut return_op2: &Operand<'tcx> = &op2;
@@ -1392,7 +1386,7 @@ where
                 self.add_call_op(destination, args, terminator, func, block);
             }
             TerminatorKind::Return => {}
-            TerminatorKind::Goto { target } => {
+            TerminatorKind::Goto { target, .. } => {
                 rap_trace!(
                     "TerminatorKind::Goto in block {:?} targeting block {:?}\n",
                     block,
@@ -1422,9 +1416,14 @@ where
         block: BasicBlock,
         body: &'tcx Body<'tcx>,
     ) {
-        match &inst.kind {
-            StatementKind::Assign(box (sink, rvalue)) => match rvalue {
-                Rvalue::BinaryOp(op, box (op1, op2)) => match op {
+        let StatementKind::Assign(assignment) = &inst.kind else {
+            return;
+        };
+        let (sink, rvalue) = &**assignment;
+        match rvalue {
+            Rvalue::BinaryOp(op, operands) => {
+                let (op1, op2) = &**operands;
+                match op {
                     BinOp::Add
                     | BinOp::Sub
                     | BinOp::Mul
@@ -1450,45 +1449,44 @@ where
                     }
 
                     _ => {}
-                },
-                Rvalue::UnaryOp(unop, operand) => {
-                    self.add_unary_op(sink, inst, rvalue, operand, *unop);
                 }
-                Rvalue::Aggregate(kind, operends) => match **kind {
-                    AggregateKind::Adt(def_id, _, _, _, _) => match def_id {
-                        _ if def_id == self.essa => {
-                            self.add_essa_op(sink, inst, rvalue, operends, block)
+            }
+            Rvalue::UnaryOp(unop, operand) => {
+                self.add_unary_op(sink, inst, rvalue, operand, *unop);
+            }
+            Rvalue::Aggregate(kind, operends) => match **kind {
+                AggregateKind::Adt(def_id, _, _, _, _) => match def_id {
+                    _ if def_id == self.essa => {
+                        self.add_essa_op(sink, inst, rvalue, operends, block)
+                    }
+                    _ if def_id == self.ssa => self.add_ssa_op(sink, inst, rvalue, operends),
+                    _ => match self.unique_adt_handler(def_id) {
+                        1 => {
+                            self.add_aggregate_op(sink, inst, rvalue, operends, 1);
                         }
-                        _ if def_id == self.ssa => self.add_ssa_op(sink, inst, rvalue, operends),
-                        _ => match self.unique_adt_handler(def_id) {
-                            1 => {
-                                self.add_aggregate_op(sink, inst, rvalue, operends, 1);
-                            }
-                            _ => {
-                                rap_trace!(
-                                    "AggregateKind::Adt with def_id {:?} in statement {:?} is not handled specially.\n",
-                                    def_id,
-                                    inst
-                                );
-                            }
-                        },
+                        _ => {
+                            rap_trace!(
+                                "AggregateKind::Adt with def_id {:?} in statement {:?} is not handled specially.\n",
+                                def_id,
+                                inst
+                            );
+                        }
                     },
-                    _ => {}
                 },
-                Rvalue::Use(operend) => {
-                    self.add_use_op(sink, inst, rvalue, operend);
-                }
-                Rvalue::Repeat(operend, count) => {
-                    self.add_repeat_use_op(sink, inst, rvalue, count);
-                }
-                Rvalue::Ref(_, borrowkind, place) => {
-                    self.add_ref_op(sink, inst, rvalue, place, *borrowkind);
-                }
-                Rvalue::RawPtr(raw_ptr_kind, place) => {
-                    self.add_ref_op(sink, inst, rvalue, place, BorrowKind::Shared);
-                }
                 _ => {}
             },
+            Rvalue::Use(operend, ..) => {
+                self.add_use_op(sink, inst, rvalue, operend);
+            }
+            Rvalue::Repeat(operend, count) => {
+                self.add_repeat_use_op(sink, inst, rvalue, count);
+            }
+            Rvalue::Ref(_, borrowkind, place) => {
+                self.add_ref_op(sink, inst, rvalue, place, *borrowkind);
+            }
+            Rvalue::RawPtr(raw_ptr_kind, place) => {
+                self.add_ref_op(sink, inst, rvalue, place, BorrowKind::Shared);
+            }
             _ => {}
         }
     }
@@ -1522,7 +1520,7 @@ where
         // We only care about Places for our analysis.
         let mut path = String::new();
         let mut func_def_id = None;
-        if let Operand::Constant(box const_operand) = func {
+        if let Operand::Constant(const_operand) = func {
             let fn_ty = const_operand.ty();
             if let ty::TyKind::FnDef(def_id, _substs) = fn_ty.kind() {
                 // Found the DefId for a direct function call!
@@ -1574,7 +1572,7 @@ where
                     self.usemap.entry(place).or_default().insert(bop_index);
                 }
 
-                Operand::Constant(_) => {
+                Operand::Constant(_) | Operand::RuntimeChecks(_) => {
                     // If it's not a Place, we can still add it as an operand.
                     // This is useful for constants or other non-place operands.
                     arg_operands.push(op.node.clone());
@@ -1593,6 +1591,10 @@ where
                             .and_modify(|old| *old = node.clone())
                             .or_insert(node);
                         IntervalType::Basic(BasicInterval::new_symb(expr.clone(), expr))
+                    }
+                    Operand::RuntimeChecks(_) => {
+                        self.vars.insert(sink, VarNode::new(sink));
+                        IntervalType::Basic(BasicInterval::new(Range::default(T::min_value())))
                     }
                     Operand::Constant(c) => {
                         let node = VarNode::new(sink);
@@ -1717,6 +1719,9 @@ where
 
                     self.defmap.insert(sink, bop_index);
                 }
+            }
+            Operand::RuntimeChecks(_) => {
+                self.def_add_varnode_sym(sink, rvalue);
             }
             Operand::Constant(constant) => {
                 rap_trace!("add_constant_op{:?}\n", inst);
@@ -1863,6 +1868,7 @@ where
                         agg_operands.push(AggregateOperand::Place(place));
                     }
                 }
+                Operand::RuntimeChecks(_) => return,
                 Operand::Constant(c) => {
                     rap_trace!("add_constant_aggregate_op {:?}\n", c);
                     agg_operands.push(AggregateOperand::Const(c.const_));
@@ -1965,6 +1971,7 @@ where
         // Match both operands simultaneously to handle all combinations.
         // Goal: Ensure source1 is always a Place if at least one Place exists.
         let (source1_place, source2_place, const_val) = match (op1, op2) {
+            (Operand::RuntimeChecks(_), _) | (_, Operand::RuntimeChecks(_)) => return,
             // Case 1: Place + Place
             (Operand::Copy(p1) | Operand::Move(p1), Operand::Copy(p2) | Operand::Move(p2)) => {
                 self.use_add_varnode_sym(p1, rvalue);
@@ -2626,11 +2633,10 @@ where
                     let next_bb = window[1];
                     let current_bb_data = &body[current_bb];
 
-                    if let Some(Terminator {
-                        kind: TerminatorKind::SwitchInt { discr, .. },
-                        ..
-                    }) = &current_bb_data.terminator
-                    {
+                    if matches!(
+                        current_bb_data.rapx_terminator().kind,
+                        TerminatorKind::SwitchInt { .. }
+                    ) {
                         let (constraint_place_1, constraint_place_2) =
                             self.switchbbs.get(&current_bb).unwrap();
                         if let Some(vbm) = self.values_branchmap.get(constraint_place_1) {

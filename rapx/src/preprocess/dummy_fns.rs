@@ -15,7 +15,7 @@ fn make_dummy_fn_sig() -> FnSig {
             safety: Safety::Default,
             constness: Const::No,
             ext: Extern::None,
-            coroutine_kind: None,
+            coroutine_marker: None,
         },
         span: DUMMY_SP,
     }
@@ -27,7 +27,6 @@ fn make_dummy_block() -> Block {
         id: DUMMY_NODE_ID,
         rules: BlockCheckMode::Default,
         span: DUMMY_SP,
-        tokens: None,
     }
 }
 
@@ -35,12 +34,13 @@ fn make_dummy_fn(ident_name: &str, build_std: bool) -> Box<Item> {
     let ident = Ident::from_str(ident_name);
 
     let fn_ast = Fn {
-        defaultness: Defaultness::Final,
+        defaultness: Defaultness::Implicit,
         ident,
         generics: Generics::default(),
         sig: make_dummy_fn_sig(),
         contract: None,
         define_opaque: None,
+        eii_impl: Default::default(),
         body: Some(Box::new(make_dummy_block())),
     };
 
@@ -50,8 +50,7 @@ fn make_dummy_fn(ident_name: &str, build_std: bool) -> Box<Item> {
         kind: ItemKind::Fn(Box::new(fn_ast)),
         vis: Visibility {
             span: DUMMY_SP,
-            kind: VisibilityKind::Public,
-            tokens: None,
+            kind: VisibilityKind::Inherited,
         },
         span: DUMMY_SP,
         tokens: None,
@@ -60,8 +59,8 @@ fn make_dummy_fn(ident_name: &str, build_std: bool) -> Box<Item> {
 
 pub(crate) fn create_dummy_fns(krate: &mut Crate, build_std: bool) {
     let raw_ptr_fn = make_dummy_fn("__raw_ptr_deref_dummy", build_std);
-    //let static_mut_fn = make_dummy_fn("__static_mut_deref_dummy");
+    let static_mut_fn = make_dummy_fn("__static_mut_deref_dummy", build_std);
 
     krate.items.push(raw_ptr_fn);
-    //krate.items.push(static_mut_fn);
+    krate.items.push(static_mut_fn);
 }

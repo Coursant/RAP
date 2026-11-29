@@ -536,7 +536,7 @@ def crate_is_proc_macro(crate_dir: Path) -> bool:
 
 
 def local_cargo_rapx_dir() -> Optional[Path]:
-    candidate = Path(__file__).resolve().parent / "rapx" / "target" / "debug" / "cargo-rapx"
+    candidate = Path(__file__).resolve().parent / "target" / "debug" / "cargo-rapx"
     return candidate.parent if candidate.exists() else None
 
 
@@ -548,18 +548,18 @@ def run_rapx(
     fallback_toolchain = _normalize_toolchain(toolchain)
     if crate_toolchain:
         attempts.append(
-            (["cargo", f"+{crate_toolchain}", "rapx", "-bounds-db"], crate_toolchain)
+            (["cargo", f"+{crate_toolchain}", "rapx", "bounds-db"], crate_toolchain)
         )
     if fallback_toolchain:
         attempts.append(
             (
-                ["cargo", f"+{fallback_toolchain}", "rapx", "-bounds-db"],
+                ["cargo", f"+{fallback_toolchain}", "rapx", "bounds-db"],
                 fallback_toolchain,
             )
         )
-    attempts.append((["cargo", "+stable", "rapx", "-bounds-db"], "stable"))
-    attempts.append((["cargo", "+nightly", "rapx", "-bounds-db"], "nightly"))
-    attempts.append((["cargo", "rapx", "-bounds-db"], "default"))
+    attempts.append((["cargo", "+stable", "rapx", "bounds-db"], "stable"))
+    attempts.append((["cargo", "+nightly", "rapx", "bounds-db"], "nightly"))
+    attempts.append((["cargo", "rapx", "bounds-db"], "default"))
 
     rap_recursive = "shallow" if crate_uses_workspace_members(crate_dir) else "none"
     seen = set()
@@ -574,7 +574,7 @@ def run_rapx(
             continue
         seen.add(cmd_key)
         env = os.environ.copy()
-        env["RAP_RECURSIVE"] = rap_recursive
+        env["RAPX_RECURSIVE"] = rap_recursive
         local_rapx_dir = local_cargo_rapx_dir()
         if local_rapx_dir is not None:
             env["PATH"] = f"{local_rapx_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -591,7 +591,7 @@ def run_rapx(
         )
         last_output = proc.stdout
         merged_output.append(
-            f"$ {' '.join(cmd)}\n# RAP_RECURSIVE={rap_recursive}\n{proc.stdout}"
+            f"$ {' '.join(cmd)}\n# RAPX_RECURSIVE={rap_recursive}\n{proc.stdout}"
         )
         if proc.returncode == 0:
             return (
@@ -826,7 +826,7 @@ def validate_args(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Download crates, run rapx -bounds-db, and build a layered JSON dataset "
+            "Download crates, run rapx bounds-db, and build a layered JSON dataset "
             "for bounds checks and LLVM BCE retention."
         )
     )
@@ -851,7 +851,7 @@ def main() -> None:
     parser.add_argument(
         "--toolchain",
         default="nightly-2025-12-06",
-        help="Rust toolchain used for cargo +<toolchain> rapx -bounds-db.",
+        help="Rust toolchain used for cargo +<toolchain> rapx bounds-db.",
     )
     parser.add_argument(
         "--timeout-sec",

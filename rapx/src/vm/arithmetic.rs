@@ -1,0 +1,539 @@
+use crate::compat::MirTerminatorExt as _;
+use rustc_middle::{
+    mir::{BinOp, Local, Operand, UnOp},
+    ty::{Ty, TyKind},
+};
+use z3::ast::{Ast, Bool, Int};
+
+use crate::util::mir_utils;
+
+use super::state::{OffsetKind, Provenance, ValueFacts, ValueSource, VmExecutor, VmValue};
+
+impl<'z3, 'tcx> VmExecutor<'z3, 'tcx> {
+    /// Inject layout constraints (>= 1) for generic AlignOf/SizeOf constants.
+    pub(crate) fn inject_layout_constraints(
+        &mut self,
+        operand: &Operand<'tcx>,
+        val: &VmValue<'z3, 'tcx>,
+    ) {
+        if let Operand::Constant(constant) = operand {
+            let text = format!("{:?}", constant.const_);
+            if mir_utils::const_int_from_debug(&text).is_none() {
+                let is_align_or_size = text.starts_with("AlignOf(") || text.starts_with("SizeOf(");
+                if is_align_or_size {
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    self.path_state.constraints.assertions.push(val.z3_term.ge(&one));
+                }
+            }
+        }
+    }
+
+    /// Preserve the divisibility relation of the recursive gcd const
+    /// expression used by slice::align_to_offsets. CTFE leaves its result
+    /// symbolic for generic element sizes.
+    pub(crate) fn try_emit_gcd_divisibility(
+        &mut self,
+        operand: &Operand<'tcx>,
+        val: &VmValue<'z3, 'tcx>,
+    ) {
+        let Operand::Constant(constant) = operand else {
+            return;
+        };
+        let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant.const_ else {
+            return;
+        };
+        let def_name = self.tcx.def_path_str(uneval.def);
+        if !def_name.contains("align_to_offsets::{constant")
+            || !mir_utils::ctfe_mir_available(self.tcx, uneval.def)
+        {
+            return;
+        }
+        let body = self.tcx.mir_for_ctfe(uneval.def);
+        let calls_gcd = body.basic_blocks.iter().any(|bb| {
+            if let rustc_middle::mir::TerminatorKind::Call { func, .. } = &bb.rapx_terminator().kind
+                && let Some(did) = mir_utils::dep_callee_def_id(func)
+            {
+                return crate::def_ids::other_api::is_gcd(self.tcx, did);
+            }
+            false
+        });
+        if !calls_gcd || uneval.args.len() < 2 {
+            return;
+        }
+        let a = self.size_sym(uneval.args.type_at(0));
+        let b = self.size_sym(uneval.args.type_at(1));
+        let g = &val.z3_term;
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        self.path_state.constraints.assertions.push(a.rem(g)._eq(&zero));
+        self.path_state.constraints.assertions.push(b.rem(g)._eq(&zero));
+        // State the lcm identity directly because Z3 may not infer it from
+        // divisibility in nonlinear integer arithmetic.
+        let a_div_g = a.div(g);
+        let b_div_g = b.div(g);
+        let lhs = Int::mul(self.z3_ctx, &[&a_div_g, &b]);
+        let rhs = Int::mul(self.z3_ctx, &[&b_div_g, &a]);
+        self.path_state.constraints.assertions.push(lhs._eq(&rhs));
+    }
+
+    /// `Some(align)` when `align` is non-trivial (≠ 1); `None` for a byte
+    /// alignment, which carries no alignment guarantee.
+    pub(crate) fn non_trivial_align(align: Int<'z3>) -> Option<Int<'z3>> {
+        (align.simplify().as_u64() != Some(1)).then_some(align)
+    }
+
+    /// The provenance allocation's alignment, when it is non-trivial (≠ 1).
+    pub(crate) fn alloc_align_of(&self, val: &VmValue<'z3, 'tcx>) -> Option<Int<'z3>> {
+        val.provenance
+            .as_ref()
+            .map(|p| self.alloc(p.alloc_id).align.clone())
+            .and_then(Self::non_trivial_align)
+    }
+
+    /// Conditional facts for the legacy nonnegative mathematical division path.
+    /// Typed machine division uses the integer kernel instead: signed Rust
+    /// division cannot inherit Euclidean or nonnegative remainder assumptions.
+    ///
+    /// `term` must be the *same* Z3 term returned by `eval_binary_op` (the
+    /// quotient), not a separate `lhs.div(rhs)` call, so the axiom constrains
+    /// the term used in subsequent operations.
+    pub(crate) fn emit_div_rem_axioms(
+        &mut self,
+        op: BinOp,
+        term: &Int<'z3>,
+        lhs: &Int<'z3>,
+        rhs: &Int<'z3>,
+    ) {
+        let quot = if matches!(op, BinOp::Div) {
+            term
+        } else {
+            &lhs.div(rhs)
+        };
+        let rem = lhs.rem(rhs);
+        let mul_term = Int::mul(self.z3_ctx, &[quot, rhs]);
+        let sum_term = Int::add(self.z3_ctx, &[&mul_term, &rem]);
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        let positive_divisor = rhs.gt(&zero);
+        let nonnegative_division = Bool::and(self.z3_ctx, &[&lhs.ge(&zero), &positive_divisor]);
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&lhs._eq(&sum_term)));
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&rem.ge(&zero)));
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&rem.lt(rhs)));
+        self.path_state.constraints
+            .assertions
+            .push(nonnegative_division.implies(&rem.le(lhs)));
+        self.path_state.constraints
+            .assertions
+            .push(nonnegative_division.implies(&quot.ge(&zero)));
+        // Direct inequality: (lhs/rhs)*rhs <= lhs
+        self.path_state.constraints
+            .assertions
+            .push(positive_divisor.implies(&mul_term.le(lhs)));
+        if rhs.as_u64().is_some_and(|r| r >= 2) {
+            let one = Int::from_u64(self.z3_ctx, 1);
+            let qp1 = Int::add(self.z3_ctx, &[quot, &one]);
+            self.path_state.constraints.assertions.push(
+                Bool::and(self.z3_ctx, &[&nonnegative_division, &lhs.ge(&one)])
+                    .implies(&qp1.le(lhs)),
+            );
+        } else {
+            if rhs.as_u64().is_some_and(|r| r >= 1) {
+                self.path_state.constraints
+                    .assertions
+                    .push(nonnegative_division.implies(&quot.le(lhs)));
+            }
+        }
+    }
+
+    fn bool_as_int(&self, cond: &Bool<'z3>) -> Int<'z3> {
+        cond.ite(
+            &Int::from_u64(self.z3_ctx, 1),
+            &Int::from_u64(self.z3_ctx, 0),
+        )
+    }
+
+    fn negate(&self, val: &Int<'z3>) -> Int<'z3> {
+        let zero = Int::from_u64(self.z3_ctx, 0);
+        Int::sub(self.z3_ctx, &[&zero, val])
+    }
+
+    pub(crate) fn eval_binary_op(&mut self, op: BinOp, lhs: &Int<'z3>, rhs: &Int<'z3>) -> Int<'z3> {
+        match op {
+            BinOp::Add | BinOp::AddWithOverflow | BinOp::AddUnchecked => {
+                Int::add(self.z3_ctx, &[lhs, rhs])
+            }
+            BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked => {
+                // `intrinsics::unchecked_sub(0, n)` lowers to `0 - n`; normalize it
+                // to a unary negation `-n` so `apply_pointer_add`'s single-child
+                // detection recovers the positive count (`ptr.sub(n)`).
+                if lhs.as_u64() == Some(0) {
+                    -rhs.clone()
+                } else {
+                    Int::sub(self.z3_ctx, &[lhs, rhs])
+                }
+            }
+            BinOp::Mul | BinOp::MulWithOverflow | BinOp::MulUnchecked => {
+                // `us_len = (len / ts) * us`: a non-exact division result times
+                // an exact gcd quotient.  Model the product as a fresh symbol
+                // and emit its byte bound `us_len * sizeof_U <= len * sizeof_T`
+                // directly, so the later `from_raw_parts_mut` InBound check
+                // (`us_len * sizeof_U`) stays degree-2 rather than the
+                // degree-3 `div * us * sizeof_U` that Z3's NIA cannot rewrite.
+                if let Some((div_lhs, div_rhs)) = self.path_state.constraints.term_caches.div_roots.get(lhs)
+                    && let Some(us_dividend) = self.path_state.constraints.term_caches.exact_div_roots.get(rhs)
+                    && let Some(ts_dividend) =
+                        self.path_state.constraints.term_caches.exact_div_roots.get(div_rhs)
+                {
+                    let us_len = self.fresh_int("us_len");
+                    self.path_state.constraints
+                        .assertions
+                        .push(us_len._eq(&Int::mul(self.z3_ctx, &[lhs, rhs])));
+                    let byte_len = Int::mul(self.z3_ctx, &[&us_len, ts_dividend]);
+                    let byte_bound = Int::mul(self.z3_ctx, &[div_lhs, us_dividend]);
+                    self.path_state.constraints.assertions.push(byte_len.le(&byte_bound));
+                    return us_len;
+                }
+                Int::mul(self.z3_ctx, &[lhs, rhs])
+            }
+            BinOp::Div => {
+                // An *exact* division (`lhs % rhs == 0` known) is represented as
+                // a fresh variable rather than the `lhs / rhs` term. The caller
+                // still emits the Euclidean identity `lhs == quot*rhs + rem`
+                // (with `rem == 0` from the divisibility), so the fresh variable
+                // satisfies `quot*rhs == lhs` linearly. This avoids the *nested*
+                // division (`x / (b/gcd)`) that Z3's nonlinear solver can't
+                // handle, leaving only degree-2 products that `nlsat` handles
+                // far more reliably. General (any exact division), not a
+                // per-function effect.
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                let exact = self.path_state
+                    .constraints
+                    .assertions
+                    .iter()
+                    .any(|c| *c == lhs.rem(rhs)._eq(&zero));
+                if exact {
+                    let q = self.fresh_int("exact_div");
+                    self.path_state.constraints
+                        .term_caches
+                        .exact_div_roots
+                        .insert(q.clone(), lhs.clone());
+                    q
+                } else {
+                    // A *non-exact* division is likewise a fresh variable (the
+                    // caller's Euclidean identity `lhs == q*rhs + rem` links it
+                    // back), so a later `(len/ts) * us` product stays a degree-2
+                    // product of two symbols instead of a `div` term that Z3's
+                    // nonlinear solver cannot combine with a multiplier.
+                    let q = self.fresh_int("div");
+                    self.path_state.constraints
+                        .term_caches
+                        .div_roots
+                        .insert(q.clone(), (lhs.clone(), rhs.clone()));
+                    q
+                }
+            }
+            BinOp::Rem => lhs.rem(rhs),
+            BinOp::Eq => self.bool_as_int(&lhs._eq(rhs)),
+            BinOp::Ne => self.bool_as_int(&lhs._eq(rhs).not()),
+            BinOp::Lt => self.bool_as_int(&lhs.lt(rhs)),
+            BinOp::Le => self.bool_as_int(&lhs.le(rhs)),
+            BinOp::Gt => self.bool_as_int(&lhs.gt(rhs)),
+            BinOp::Ge => self.bool_as_int(&lhs.ge(rhs)),
+            BinOp::Offset => Int::add(self.z3_ctx, &[lhs, rhs]),
+            BinOp::BitAnd => {
+                let left = lhs.simplify();
+                let right = rhs.simplify();
+                let all_bits = Int::from_i64(self.z3_ctx, -1);
+                if left == all_bits {
+                    return rhs.clone();
+                }
+                if right == all_bits {
+                    return lhs.clone();
+                }
+                if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
+                    return Int::from_u64(self.z3_ctx, left & right);
+                }
+                let result = self.fresh_int("binop");
+                if let Some(mask) = rhs.simplify().as_u64() {
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    if mask == 0 {
+                        self.path_state.constraints.assertions.push(result._eq(&zero));
+                    } else if mask.trailing_zeros() > 0 {
+                        // AND preserves the zero low bits of a constant mask.
+                        let divisor = Int::from_u64(self.z3_ctx, 1_u64 << mask.trailing_zeros());
+                        self.path_state.constraints.assertions.push(result.rem(&divisor)._eq(&zero));
+                    }
+                }
+                // `x & y` lies in `[0, x]` only when `x >= 0`. For example,
+                // `-1 & 1 == 1`; asserting `result <= x` would make a reachable
+                // branch unsatisfiable and could hide an unsafe call.
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                self.path_state.constraints.assertions.push(
+                    lhs.ge(&zero)
+                        .implies(&Bool::and(self.z3_ctx, &[&result.ge(&zero), &result.le(lhs)])),
+                );
+                // A non-negative constant mask also bounds the result in
+                // `[0, mask]`, even when `lhs` is negative.
+                // This lets `(rhs & (BITS - 1)) < BITS` be discharged. The
+                // mask may be a folded expression (`SubWithOverflow(BITS, 1)`),
+                // so `simplify()` is used to recover its constant value.
+                if rhs.simplify().as_u64().is_some() {
+                    self.path_state.constraints.assertions.push(result.ge(&zero));
+                    self.path_state.constraints.assertions.push(result.le(rhs));
+                }
+                if self.path_state.constraints.term_caches.not_mask_terms.contains(rhs) {
+                    // rhs is a two's-complement mask `!(align-1) == -align`,
+                    // so `align = -rhs`. The result of `x & !(align-1)` is
+                    // `x` rounded down to a multiple of `align` (i.e. align_up
+                    // of the pre-incremented value).
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    let align = Int::sub(self.z3_ctx, &[&zero, rhs]);
+                    self.path_state.constraints
+                        .assertions
+                        .push(result.rem(&align)._eq(&zero));
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    let addr = Int::add(self.z3_ctx, &[lhs, rhs, &one]);
+                    self.path_state.constraints.assertions.push(result.ge(&addr));
+                }
+                result
+            }
+            BinOp::BitOr => {
+                let result = self.fresh_int("binop");
+                let zero = Int::from_u64(self.z3_ctx, 0);
+                // Bitwise OR only sets bits, so the result is non-zero whenever
+                // either operand is non-zero.  Emit an implication (rather than
+                // `result >= lhs`, which is only valid for non-negative values)
+                // so `NonZero` bit-or methods discharge their `!= 0` obligation
+                // for both signed and unsigned instantiations.
+                self.path_state.constraints
+                    .assertions
+                    .push(lhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                self.path_state.constraints
+                    .assertions
+                    .push(rhs._eq(&zero).not().implies(&result._eq(&zero).not()));
+                result
+            }
+            _ => self.fresh_int("binop"),
+        }
+    }
+
+    pub(crate) fn eval_unary_op(&mut self, op: UnOp, val: &Int<'z3>, is_bool: bool) -> Int<'z3> {
+        match op {
+            UnOp::Not => {
+                if is_bool {
+                    let zero = Int::from_u64(self.z3_ctx, 0);
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    val._eq(&zero).ite(&one, &zero)
+                } else {
+                    let one = Int::from_u64(self.z3_ctx, 1);
+                    let result = Int::sub(self.z3_ctx, &[&self.negate(val), &one]);
+                    self.path_state.constraints
+                        .term_caches
+                        .not_mask_terms
+                        .insert(result.clone());
+                    result
+                }
+            }
+            UnOp::Neg => self.negate(val),
+            UnOp::PtrMetadata => self.fresh_int("ptr_metadata"),
+        }
+    }
+
+    pub(crate) fn integer_limits(
+        &self,
+        ty: Ty<'tcx>,
+    ) -> Option<(Int<'z3>, Int<'z3>, Int<'z3>, bool)> {
+        let layout = self.integer_layout(ty)?;
+        Some((
+            layout.min(self.z3_ctx),
+            layout.max(self.z3_ctx),
+            layout.modulus(self.z3_ctx),
+            layout.signed,
+        ))
+    }
+
+    pub(crate) fn wrap_integer_term(&self, ty: Ty<'tcx>, raw: &Int<'z3>) -> Int<'z3> {
+        let Some(layout) = self.integer_layout(ty) else {
+            return raw.clone();
+        };
+        let min = layout.min(self.z3_ctx);
+        let max = layout.max(self.z3_ctx);
+        if self.path_implies(&raw.ge(&min)) && self.path_implies(&raw.le(&max)) {
+            return raw.clone();
+        }
+        layout.normalize(self.z3_ctx, raw)
+    }
+
+    /// Compute the preserved alignment when doing `base + offset * stride`.
+    /// Pointer arithmetic only ever *preserves* the base's alignment; it never
+    /// creates it. When the base's alignment is unknown, we cannot conclude
+    /// anything about the result (a `wrapping_add` over misaligned storage does
+    /// not become aligned just because the stride is a power of two).
+    fn compute_pointer_add_align(
+        &self,
+        base: &VmValue<'z3, 'tcx>,
+        offset: &VmValue<'z3, 'tcx>,
+        stride_bytes: u64,
+    ) -> Option<Int<'z3>> {
+        let base_align = base.facts.align_n.as_ref()?;
+        // Concrete alignment: the result stays n-aligned only if the stride is
+        // a multiple of n.  A symbolic alignment can't be decided against a
+        // concrete stride, so drop it here (the `check_align` SMT query
+        // re-derives alignment from the allocation's align and the
+        // `sizeof_T % align_T == 0` layout constraint).
+        let n = base_align.simplify().as_u64()?;
+        if stride_bytes > 0 && stride_bytes.is_multiple_of(n) {
+            return Some(base_align.clone());
+        }
+        if let Some(offset_align) = offset.facts.align_n.as_ref()
+            && let Some(m) = offset_align.simplify().as_u64()
+            && m.checked_mul(stride_bytes).is_some_and(|multiple| multiple.is_multiple_of(n))
+        {
+            return Some(base_align.clone());
+        }
+        None
+    }
+
+    /// The byte stride for a pointer add/sub: the fixed `stride`, or the pointee's
+    /// symbolic size when the stride is element-sized (a generic `T`).
+    fn pointer_stride_term(
+        &mut self,
+        dest: Local,
+        base: &VmValue<'z3, 'tcx>,
+        stride: Option<u64>,
+    ) -> Int<'z3> {
+        match stride {
+            Some(s) => Int::from_u64(self.z3_ctx, s),
+            None => {
+                let dest_ty = self.body().local_decls[dest].ty;
+                let dest_pointee = mir_utils::pointee_ty(dest_ty).unwrap_or(dest_ty);
+                let base_pointee = mir_utils::pointee_ty(base.ty).unwrap_or(base.ty);
+                // A generic callee can name the caller's element type with a
+                // distinct Ty::Param. Pointer arithmetic uses the incoming
+                // pointer's element size when both types are generic.
+                let generic_pointer = matches!(
+                    (base_pointee.kind(), dest_pointee.kind()),
+                    (TyKind::Param(_), TyKind::Param(_))
+                );
+                let pointee = match base_pointee.kind() {
+                    TyKind::Array(element, _) | TyKind::Slice(element) => *element,
+                    TyKind::Str => return Int::from_u64(self.z3_ctx, 1),
+                    _ if generic_pointer => base_pointee,
+                    _ => dest_pointee,
+                };
+                self.size_sym(pointee)
+            }
+        }
+    }
+
+    /// Model `dest = base.offset(offset)` with element/byte stride and tracked
+    /// provenance (`offset_kind`), shared by call effects
+    /// and the inlined `Offset` MIR statement.
+    pub(crate) fn apply_pointer_add(
+        &mut self,
+        dest: Local,
+        base: &VmValue<'z3, 'tcx>,
+        offset: &VmValue<'z3, 'tcx>,
+        stride: Option<u64>,
+        dereferenceable: bool,
+    ) {
+        // `sub` lowers `intrinsics::unchecked_sub(0, n)` to a unary negation `-n`
+        // (`eval_binary_op` folds `0 - x` to `-x`).  Recover the positive count
+        // and model the result as `base - count*stride` (a negated product) so a
+        // later `+ count*stride` in `Allocated`'s byte-coverage query cancels
+        // linearly, instead of `base + (-count)*stride` whose `(-count)*stride`
+        // product Z3's nonlinear solver cannot factor out.
+        let (offset_term, subtract) = if offset.z3_term.num_children() == 1
+            && let Some(positive) = offset.z3_term.nth_child(0).and_then(|c| c.as_int())
+        {
+            (positive, true)
+        } else {
+            (offset.z3_term.clone(), false)
+        };
+        let stride_term = self.pointer_stride_term(dest, base, stride);
+        let adjusted_offset = if stride == Some(1) {
+            offset_term.clone()
+        } else {
+            Int::mul(self.z3_ctx, &[&offset_term, &stride_term])
+        };
+        let combine = |l: &Int<'z3>, r: &Int<'z3>| {
+            if subtract {
+                Int::sub(self.z3_ctx, &[l, r])
+            } else {
+                Int::add(self.z3_ctx, &[l, r])
+            }
+        };
+        let new_term = combine(&base.z3_term, &adjusted_offset);
+        let is_field_offset = offset.is_field_offset()
+            && base
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.offset.as_u64() == Some(0));
+        let element_offset = if stride == Some(1) {
+            None
+        } else {
+            match base.provenance.as_ref().and_then(|p| match &p.offset_kind {
+                Some(OffsetKind::Element { index, stride })
+                    if stride.simplify() == stride_term.simplify() =>
+                {
+                    Some(index.clone())
+                }
+                _ => None,
+            }) {
+                Some(e) => Some(combine(&e, &offset_term)),
+                None if base
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.offset.as_u64() == Some(0)) =>
+                {
+                    Some(if subtract {
+                        -offset_term.clone()
+                    } else {
+                        offset_term.clone()
+                    })
+                }
+                None => None,
+            }
+        };
+        let offset_kind = if is_field_offset {
+            Some(OffsetKind::Field)
+        } else if let Some(e) = element_offset {
+            Some(OffsetKind::Element {
+                index: e,
+                stride: stride_term.clone(),
+            })
+        } else {
+            Some(OffsetKind::Byte)
+        };
+        let adjusted_provenance = base.provenance.as_ref().map(|prov| Provenance {
+            alloc_id: prov.alloc_id,
+            offset: combine(&prov.offset, &adjusted_offset),
+            offset_kind,
+        });
+        let align_n = match stride {
+            Some(s) => self.compute_pointer_add_align(base, offset, s),
+            None => base.facts.align_n.clone(),
+        };
+        let val = VmValue {
+            z3_term: new_term,
+            ty: self.body().local_decls[dest].ty,
+            provenance: adjusted_provenance,
+            facts: ValueFacts {
+                non_null: base.facts.non_null,
+                read_only: base.facts.read_only,
+                dangling: base.facts.dangling,
+                in_bounds: dereferenceable,
+                index_bounds: None,
+                align_n,
+                init: base.facts.init,
+                into_raw_id: base.facts.into_raw_id,
+            },
+            source: ValueSource::None,
+        };
+        self.set_local(dest, val);
+    }
+}

@@ -27,7 +27,7 @@ These arguments are the ones you will usually change between runs:
 
 ## Online Mode
 
-Fetch popular crates from crates.io, download sources, run `rapx -bounds-db`, and build the dataset:
+Fetch popular crates from crates.io, download sources, run `rapx bounds-db`, and build the dataset:
 
 ```bash
 python collect_popular_crates_bc_dataset.py \

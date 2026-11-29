@@ -1,16 +1,15 @@
 use super::statistic::Statistics;
-use crate::{rap_debug, rap_info, rap_trace};
+
 use rustc_hir::{
-    BodyId, BodyOwnerKind, FnDecl,
+    BodyId, FnDecl,
     def_id::{DefId, LocalDefId},
     intravisit::{FnKind, Visitor, walk_block, walk_fn},
 };
 use rustc_middle::{
     hir::nested_filter,
-    ty::{self, FnSig, ParamEnv, Ty, TyCtxt, TyKind},
+    ty::{self, TyCtxt, TyKind},
 };
 use rustc_span::Span;
-use std::io::Write;
 
 pub struct FnVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -27,7 +26,7 @@ fn is_api_public(fn_def_id: impl Into<DefId>, tcx: TyCtxt<'_>) -> bool {
         tcx.effective_visibilities(()).effective_vis(local_id)
     );
     tcx.effective_visibilities(()).is_directly_public(local_id)
-    // || tcx.effective_visibilities(()).is_exported(local_id)
+        || tcx.effective_visibilities(()).is_exported(local_id)
 }
 
 impl<'tcx> FnVisitor<'tcx> {
@@ -43,28 +42,45 @@ impl<'tcx> FnVisitor<'tcx> {
     fn work_at_fn<'v>(
         &mut self,
         fk: FnKind<'v>,
-        fd: &'v FnDecl<'v>,
-        b: BodyId,
-        span: Span,
+        _: &'v FnDecl<'v>,
+        _: BodyId,
+        _: Span,
         id: LocalDefId,
     ) {
         let fn_did = id.to_def_id();
+        rap_debug!("API path: {}", self.tcx.def_path_str(fn_did));
+        rap_debug!(
+            "fn_sig: {}",
+            self.tcx
+                .type_of(fn_did)
+                .instantiate_identity()
+                .skip_norm_wip()
+        );
+        rap_debug!(
+            "visibility: {:?}",
+            self.tcx
+                .effective_visibilities(())
+                .effective_vis(fn_did.as_local().unwrap())
+                .unwrap()
+        );
 
         if !is_api_public(fn_did, self.tcx) {
+            rap_debug!("skip for not public API");
             return;
         }
-        rap_debug!("API path: {}", self.tcx.def_path_str(fn_did));
-        rap_debug!("type: {}", self.tcx.type_of(fn_did).instantiate_identity());
+
         let is_generic = self
             .tcx
             .generics_of(fn_did)
             .requires_monomorphization(self.tcx);
         let fn_sig = self.tcx.fn_sig(fn_did);
-        rap_debug!("fn_sig: {}", fn_sig.instantiate_identity());
-        for input in fn_sig.instantiate_identity().inputs_and_output().iter() {
+        rap_debug!("fn_sig: {:?}", fn_sig);
+        let inst_fn_sig = fn_sig.instantiate_identity();
+        let inst_fn_sig = inst_fn_sig.skip_norm_wip();
+        let inputs = inst_fn_sig.inputs_and_output();
+        for input in inputs.iter() {
             rap_debug!("param: {:?}", input);
-            let input_ty = input.skip_binder();
-            if let TyKind::Ref(r, ty, _) = input.skip_binder().kind() {
+            if let TyKind::Ref(r, _ty, _) = input.skip_binder().kind() {
                 rap_debug!("region kind: {:?} {:?}", r.type_flags(), r.kind());
                 match r.kind() {
                     ty::ReEarlyParam(re) => {
@@ -78,11 +94,15 @@ impl<'tcx> FnVisitor<'tcx> {
             }
         }
 
-        rap_debug!("type(debug): {:?}", self.tcx.type_of(fn_did));
+        rap_debug!(
+            "type(debug): {:?}",
+            self.tcx
+                .type_of(fn_did)
+                .instantiate_identity()
+                .skip_norm_wip()
+        );
         rap_debug!("fn_sig(debug): {:?}", fn_sig);
-        let late_fn_sig = self
-            .tcx
-            .liberate_late_bound_regions(fn_did, fn_sig.instantiate_identity());
+        let late_fn_sig = self.tcx.liberate_late_bound_regions(fn_did, inst_fn_sig);
         rap_debug!("late_fn_sig: {:?}", late_fn_sig);
 
         if is_generic {
@@ -91,7 +111,7 @@ impl<'tcx> FnVisitor<'tcx> {
             self.stats.pub_non_generic_api.insert(fn_did);
         }
 
-        if fk.header().map_or(false, |header| header.is_unsafe()) {
+        if fk.header().is_some_and(|header| header.is_unsafe()) {
             self.stats.pub_unsafe_api.insert(fn_did);
         }
     }

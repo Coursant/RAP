@@ -1,538 +1,482 @@
 #![allow(clippy::bool_assert_comparison)]
-use std::path::Path;
+use fs4::fs_std::FileExt;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Checks if any bug message in the output has confidence > 50
-pub fn detected_high_confidence(output: &str) -> bool {
-    // Regex to find confidence, e.g., `confidence 50%`
-    let re = regex::Regex::new(r"confidence (\d+)%").unwrap();
-    output.lines().any(|line| {
-        if let Some(cap) = re.captures(line) {
-            if let Some(conf_str) = cap.get(1) {
-                if let Ok(conf) = conf_str.as_str().parse::<u32>() {
-                    return conf > 10;
-                }
+fn project_path(dir: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(dir)
+}
+
+/// Count `  Path [` lines inside a function's output block.
+fn path_count_for(output: &str, fn_name: &str) -> usize {
+    let header = format!("Function: \"{}\":", fn_name);
+    let mut in_block = false;
+    let mut count = 0;
+    for line in output.lines() {
+        if line.contains(&header) {
+            in_block = true;
+            continue;
+        }
+        if in_block {
+            if line.contains("Function:") {
+                break;
+            }
+            if line.trim().starts_with("Path [") {
+                count += 1;
             }
         }
-        false
-    })
+    }
+    count
+}
+
+struct LockGuard {
+    // Held for its flock; dropped (fd closed) when the guard goes out of scope.
+    _file: std::fs::File,
+}
+
+impl LockGuard {
+    fn new(path: PathBuf) -> Self {
+        // A per-fixture lock keyed by the fixture path, kept in the system temp
+        // dir and never deleted.  Deleting it would open the classic
+        // inode-switch race: a waiter holds a lock on the (now-unlinked) inode
+        // while a newcomer creates and locks a fresh inode, so both proceed.
+        let lock_name = format!("rapx-test-{:016x}.lock", hash_path(&path));
+        let lock_path = std::env::temp_dir().join(lock_name);
+        let file = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("Failed to open lock file");
+        file.lock_exclusive().expect("Failed to acquire lock");
+        Self { _file: file }
+    }
+}
+
+fn hash_path(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[inline(always)]
-fn running_tests_with_arg(dir: &str, arg: &str) -> String {
-    let raw_path = "./tests/".to_owned() + dir;
-    let project_path = Path::new(&raw_path);
+fn run_with_args(dir: &str, args: &[&str]) -> String {
+    let project_path = project_path(dir);
+    let _lock = LockGuard::new(project_path.join(".rapx-test.lock"));
 
-    let output = Command::new("cargo")
-        .arg("rapx")
-        .arg(arg)
-        .current_dir(project_path)
+    let mut command = cargo_rapx_command();
+    command.env("CARGO_TERM_COLOR", "never");
+    if args.first() == Some(&"verify") && !args.contains(&"--path-limit") {
+        if let Ok(limit) = std::env::var("VERIFY_PATH_LIMIT") {
+            let separator = args.iter().position(|arg| *arg == "--").unwrap_or(args.len());
+            command.args(&args[..separator]);
+            command.arg("--path-limit").arg(&limit);
+            command.args(&args[separator..]);
+        } else {
+            command.args(args);
+        }
+    } else {
+        command.args(args);
+    }
+    let output = command
+        .current_dir(&project_path)
         .output()
         .expect("Failed to execute cargo rapx");
 
-    String::from_utf8_lossy(&output.stderr).into_owned()
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_no_parse_error(&stderr);
+    stderr
 }
 
-// ================Dangling Pointer Detection Test=====================
-#[test]
-fn test_dangling_min() {
-    let output = running_tests_with_arg("uaf/dangling_min", "-F");
-    assert_eq!(
-        output.contains("Dangling pointer detected in function \"create_vec\""),
-        true
-    );
-}
-
-#[test]
-fn test_df_min() {
-    let output = running_tests_with_arg("uaf/df_min", "-F");
-    assert_eq!(
-        output.contains("Double free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_df_unwinding() {
-    let output = running_tests_with_arg("uaf/df_unwinding", "-F");
-    assert_eq!(output.contains("Double free detected"), true);
-}
-
-#[test]
-fn test_dp_lengthy() {
-    let output = running_tests_with_arg("uaf/dp_lengthy", "-F");
-    assert_eq!(
-        output.contains("Dangling pointer detected in function \"call\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_drop() {
-    let output = running_tests_with_arg("uaf/uaf_drop", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_drop2() {
-    let output = running_tests_with_arg("uaf/uaf_drop2", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_drop_in_place() {
-    let output = running_tests_with_arg("uaf/uaf_drop_in_place", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_lifetime() {
-    let output = running_tests_with_arg("uaf/uaf_lifetime", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_small() {
-    let output = running_tests_with_arg("uaf/uaf_small", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"main\""),
-        true
-    );
-}
-
-#[test]
-fn test_uaf_swithint() {
-    let output = running_tests_with_arg("uaf/uaf_swithint", "-F");
-    assert_eq!(
-        output.contains("Use-after-free detected in function \"evil_test\""),
-        true
-    );
-}
-
-#[test]
-fn test_false_wrapper() {
-    let output = running_tests_with_arg("uaf/false_wrapper", "-F");
-    assert_eq!(detected_high_confidence(&output), false);
-}
-
-#[test]
-fn test_false_scc1() {
-    let output = running_tests_with_arg("uaf/false_scc1", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_false_tuple_transitive() {
-    let output = running_tests_with_arg("uaf/false_tuple_transitive", "-F");
-    assert_eq!(detected_high_confidence(&output), false);
-}
-
-#[test]
-fn test_false_arc() {
-    let output = running_tests_with_arg("uaf/false_arc", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_false_clone1() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_clone1", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_false_field_clone() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_field_clone", "-F");
-    assert_eq!(detected_high_confidence(&output), false);
-}
-
-#[test]
-fn test_false_mutate() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_mutate", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_false_loop_drop() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_loop_drop", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_false_memtake() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_memtake", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-#[test]
-fn test_reference() {
-    #[allow(unused)]
-    let output = running_tests_with_arg("uaf/false_reference", "-F");
-    assert_eq!(output.contains("detected"), false);
-}
-
-// ===============Alias(MOP) Analysis Test==============
-#[test]
-fn test_alias_from_raw_parts_in() {
-    let output = running_tests_with_arg("alias/alias_from_raw_parts_in", "-alias");
-    assert_eq!(output.contains("foo\": (0.0,1)"), true);
-}
-
-#[test]
-fn test_alias_from_raw_parts() {
-    let output = running_tests_with_arg("alias/alias_from_raw_parts", "-alias");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_not_alias_iter() {
-    let output = running_tests_with_arg("alias/not_alias_iter", "-alias");
-    assert_eq!(output.contains("foo\": null"), true);
-}
-
-#[test]
-fn test_alias_field() {
-    let output = running_tests_with_arg("alias/alias_field", "-alias");
-    assert_eq!(
-        output.contains("\"foo\": (0,1.1), (0,1.0)")
-            || output.contains("\"foo\": (0,1.0), (0,1.1)"),
-        true
-    );
-}
-
-#[test]
-fn test_alias_lib_no_caller() {
-    let output = running_tests_with_arg("alias/alias_lib_no_caller", "-alias");
-    assert_eq!(output.contains("new\": (0.0,1.0)"), true);
-}
-
-#[test]
-fn test_alias_scc() {
-    let output = running_tests_with_arg("alias/alias_scc", "-alias");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_sub_scc1() {
-    let output = running_tests_with_arg("alias/alias_sub_scc1", "-alias");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_sub_scc2() {
-    let output = running_tests_with_arg("alias/alias_sub_scc2", "-alias");
-    assert_eq!(output.contains("foo\": (0,1), (0,2)"), true);
-}
-
-#[test]
-fn test_alias_switch() {
-    let output = running_tests_with_arg("alias/alias_switch", "-alias");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_copy_on_deref() {
-    let output = running_tests_with_arg("alias/alias_copy_for_deref", "-alias");
-    assert_eq!(output.contains("new\": (0.0,1.0)"), true);
-}
-
-#[test]
-fn test_alias_indirect() {
-    let output = running_tests_with_arg("alias/alias_indirect", "-alias");
-    assert_eq!(output.contains("iter_prop\": (0.0,1.0)"), true);
-}
-
-// ===============Alias(MFP) Analysis Test==============
-#[test]
-fn test_alias_mfp_from_raw_parts_in() {
-    let output = running_tests_with_arg("alias/alias_from_raw_parts_in", "-alias-mfp");
-    assert_eq!(output.contains("foo\": (0.0,1)"), true);
-}
-
-#[test]
-fn test_alias_mfp_from_raw_parts() {
-    let output = running_tests_with_arg("alias/alias_from_raw_parts", "-alias-mfp");
-    // assert_eq!(output.contains("foo\": (0,1)"), true);
-    assert_eq!(output.contains("foo\": (0.0,1)"), true); // This is slightly different from MOP
-}
-
-#[test]
-fn test_alias_mfp_not_alias_iter() {
-    let output = running_tests_with_arg("alias/not_alias_iter", "-alias-mfp");
-    assert_eq!(output.contains("foo\": null"), true);
-}
-
-#[test]
-fn test_alias_mfp_field() {
-    let output = running_tests_with_arg("alias/alias_field", "-alias-mfp");
-    assert_eq!(
-        output.contains("\"foo\": (0,1.1), (0,1.0)")
-            || output.contains("\"foo\": (0,1.0), (0,1.1)"),
-        true
-    );
-}
-
-#[test]
-fn test_alias_mfp_lib_no_caller() {
-    let output = running_tests_with_arg("alias/alias_lib_no_caller", "-alias-mfp");
-    assert_eq!(output.contains("new\": (0.0,1.0)"), true);
-}
-
-#[test]
-fn test_alias_mfp_scc() {
-    let output = running_tests_with_arg("alias/alias_scc", "-alias-mfp");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_mfp_sub_scc1() {
-    let output = running_tests_with_arg("alias/alias_sub_scc1", "-alias-mfp");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_mfp_sub_scc2() {
-    let output = running_tests_with_arg("alias/alias_sub_scc2", "-alias-mfp");
-    assert_eq!(output.contains("foo\": (0,1), (0,2)"), true);
-}
-
-#[test]
-fn test_alias_mfp_switch() {
-    let output = running_tests_with_arg("alias/alias_switch", "-alias-mfp");
-    assert_eq!(output.contains("foo\": (0,1)"), true);
-}
-
-#[test]
-fn test_alias_mfp_copy_on_deref() {
-    let output = running_tests_with_arg("alias/alias_copy_for_deref", "-alias-mfp");
-    assert_eq!(output.contains("new\": (0.0,1.0)"), true);
-}
-
-#[test]
-fn test_alias_mfp_indirect() {
-    let output = running_tests_with_arg("alias/alias_indirect", "-alias-mfp");
-    assert_eq!(output.contains("iter_prop\": (0.0,1.0)"), true);
-}
-
-#[test]
-fn test_leak_ctor() {
-    let output = running_tests_with_arg("leak/leak_ctor", "-M");
-    assert_eq!(
-        output.contains("Memory Leak detected in function main"),
-        false
-    );
-}
-
-#[test]
-fn test_leak_orphan() {
-    let output = running_tests_with_arg("leak/leak_orphan", "-M");
-    assert_eq!(
-        output.contains("Memory Leak detected in function main"),
-        true
-    );
-}
-
-#[test]
-fn test_leak_orphan_timeout() {
-    let output = running_tests_with_arg("leak/leak_orphan", "-timeout=0");
-    assert!(output.contains("Process killed due to timeout"));
-}
-
-#[test]
-fn test_leak_proxy() {
-    let output = running_tests_with_arg("leak/leak_proxy", "-M");
-    assert_eq!(
-        output.contains("Memory Leak detected in function main"),
-        true
-    );
-}
-
-#[test]
-fn test_heap_cell() {
-    let output = running_tests_with_arg("ownedheap/heap_cell", "-ownedheap");
-    assert_eq!(
-        output.contains("Cell\": False, <1>")
-            && output.contains("RefCell\": False, <1>")
-            && output.contains("UnsafeCell\": False, <1>")
-            && output.contains("Rc\": True, <1,1>")
-            && output.contains("Arc\": True, <1,1>")
-            && output.contains("UniqueRc\": True, <1,1>"),
-        true
-    );
-}
-
-#[test]
-fn test_heap_collections() {
-    let output = running_tests_with_arg("ownedheap/heap_collections", "-ownedheap");
-    assert_eq!(
-        output.contains("Unique\": True, <0>")
-            && output.contains("Box\": True, <0,1>")
-            && output.contains("Vec\": True, <0,1>")
-            && output.contains("String\": True, <>")
-            && output.contains("LinkedList\": True, <1,1>")
-            && output.contains("HashMap\": True, <0,0,1>")
-            && output.contains("BTreeMap\": True, <0,0,1>")
-            && output.contains("HashSet\": True, <0,1>")
-            && output.contains("BTreeSet\": True, <0,1>"),
-        true
-    );
-}
-
-#[test]
-fn test_heap_nested() {
-    let output: String = running_tests_with_arg("ownedheap/heap_nested", "-ownedheap");
-    assert_eq!(
-        output.contains("X\": False, <1>")
-            && output.contains("Y\": False, <1>")
-            && output.contains("Example\": True, <1,1,0,1>"),
-        true
-    );
-}
-
-#[test]
-fn test_heap_proxy() {
-    let output = running_tests_with_arg("ownedheap/heap_proxy", "-ownedheap");
-    assert_eq!(
-        output.contains("Proxy1\": False, <0>")
-            && output.contains("Proxy2\": True, <0>")
-            && output.contains("Proxy3\": False, <0,0>")
-            && output.contains("Proxy4\": False, <1>")
-            && output.contains("Proxy5\": True, <0>"),
-        true
-    );
-}
-
-#[test]
-fn test_upg_safe_caller() {
-    let output = running_tests_with_arg("upg/safe_caller", "-upg");
-    assert_eq!(output.contains("from_raw_parts"), true);
-}
-
-#[test]
-fn test_upg_raw_ptr() {
-    let output = running_tests_with_arg("upg/raw_ptr", "-upg");
-    assert_eq!(output.contains("raw_ptr_deref_dummy"), true);
-}
-
-#[test]
-fn test_upg_static_mut() {
-    let output = running_tests_with_arg("upg/static_mut", "-upg");
-    assert_eq!(output.contains("::COUNTER"), true);
-}
-
-#[test]
-fn test_range_analysis() {
-    let output = running_tests_with_arg("range/range_1", "-range");
-
-    let expected_ranges = vec![
-        "_20 => Regular [0, 0]",
-        "_47 => Regular [1, 100]",
-        "_25 => Regular [0, 100]",
-        "_28 => Regular [0, 0]",
-        "_39 => Regular [1, 99]",
-        "_29 => Regular [0, 99]",
-        "_41 => Regular [0, 98]",
-        "_33 => Regular [0, 99]",
-        "_34 => Regular [0, 99]",
-        "_38 => Regular [1, 99]",
-        "_40 => Regular [0, 98]",
-        "_46 => Regular [1, 100]",
-    ];
-
-    for expected in expected_ranges {
+/// Every test case runs through `run_with_args`; a RAPx attribute that fails to
+/// parse is only logged and then silently dropped, which would otherwise let a
+/// regression (like a broken `#[rapx::invariant(...)]`) go unnoticed while the
+/// function still verifies as SOUND. Fail hard here instead.
+fn assert_no_parse_error(output: &str) {
+    for pattern in [
+        "Failed to parse RAPx",
+        "contract expression not supported by grammar",
+        "contract predicate not supported by grammar",
+        "contract place not parseable",
+    ] {
         assert!(
-            output.contains(expected),
-            "Missing expected range: '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
-    }
-}
-#[test]
-
-fn test_interprocedual_range_analysis() {
-    let output = running_tests_with_arg("range/range_2", "-range");
-
-    let expected_ranges = vec![
-        "_7 => Regular [42, 42]",
-        "_9 => Regular [Min, Max]",
-        "_10 => Regular [52, 52]",
-        "_12 => Regular [100, 100]",
-    ];
-
-    for expected in expected_ranges {
-        assert!(
-            output.contains(expected),
-            "Missing expected range: '{}'\nFull output:\n{}",
-            expected,
-            output
+            !output.contains(pattern),
+            "RAPx contract parse error detected ({pattern}):\n{output}"
         );
     }
 }
 
-#[test]
-fn test_callgraph_dynamic_dispatch() {
-    let output = running_tests_with_arg("callgraph/dynamic", "-callgraph");
+fn cargo_rapx_command() -> Command {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_cargo-rapx") {
+        let path = PathBuf::from(path);
+        let mut command = Command::new(&path);
+        command.arg("rapx");
+        prepend_local_bin_to_path(&mut command, path.parent());
+        return command;
+    }
 
-    let expected_calls = vec!["-> <Dog as Animal>::speak", "-> <Cat as Animal>::speak"];
+    let mut command = Command::new("cargo");
+    command.arg("rapx");
+    command
+}
 
-    for expected in expected_calls {
-        assert!(
-            output.contains(expected),
-            "Missing dynamic call '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
+fn prepend_local_bin_to_path(command: &mut Command, cargo_rapx_dir: Option<&Path>) {
+    let local_rapx_dir = option_env!("CARGO_BIN_EXE_rapx")
+        .and_then(|path| PathBuf::from(path).parent().map(Path::to_path_buf))
+        .or_else(|| cargo_rapx_dir.map(Path::to_path_buf));
+    let Some(local_rapx_dir) = local_rapx_dir else {
+        return;
+    };
+
+    let mut paths = vec![local_rapx_dir];
+    if let Some(path) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&path));
+    }
+    if let Ok(path) = std::env::join_paths(paths) {
+        command.env("PATH", OsString::from(path));
     }
 }
 
-#[test]
-fn test_symbolic_interval() {
-    let output = running_tests_with_arg("range/range_symbolic", "-range");
-
-    let expected_ranges = vec![
-        "Processing function: foo2",
-        "Binary(Add, Place(_1), Constant(Val(Scalar(0x00000001), i32)))",
-        "Processing function: const_identity_case",
-        "Var: _12. [ Place(_1) , Place(_1) ]",
-    ];
-
-    for expected in expected_ranges {
-        assert!(
-            output.contains(expected),
-            "Missing expected symbolic interval: '{}'\nFull output:\n{}",
-            expected,
-            output
-        );
-    }
-
+fn assert_contain(output: &str, pattern: &str) {
     assert!(
-        !output
-            .contains("Binary(AddWithOverflow, Place(_1), Constant(Val(Scalar(0x00000000), i32)))"),
-        "Constant identity `x + 0` should be simplified in symbolic expression.\nFull output:\n{}",
+        output.contains(pattern),
+        "Missing pattern:\n{}\nFull output:\n{}",
+        pattern,
         output
     );
+}
 
+fn assert_not_contain(output: &str, pattern: &str) {
     assert!(
-        !output
-            .contains("Binary(MulWithOverflow, Place(_1), Constant(Val(Scalar(0x00000001), i32)))"),
-        "Constant identity `x * 1` should be simplified in symbolic expression.\nFull output:\n{}",
+        !output.contains(pattern),
+        "Unexpected pattern:\n{}\nFull output:\n{}",
+        pattern,
         output
     );
+}
+
+fn assert_unproved_exclusive(output: &str, function: &str, allowed: &[&str]) {
+    assert_unproved_exclusive_with_result(output, function, allowed, "UNSOUND");
+}
+
+/// Assert that `function` is UNSOUND and that `property` is unproved
+/// (`Failed`/`Unknown`, in plain, `[hazard]`, or `[option]` form). Unlike
+/// [`assert_unproved_exclusive`], it does NOT require that *only* `property`
+/// fails — the failing set may cascade (e.g. an unannotated raw-pointer field
+/// fails `NonNull`/`ValidPtr`/`Align`/`Alias` together), so the test pins only
+/// the primary signal.
+fn assert_unproved(output: &str, function: &str, property: &str) {
+    assert_contain(output, &format!("function: {function}"));
+    let block = extract_block_after(output, &format!("function: {function}"));
+    assert_property_failed(&block, property, function);
+    assert_contain(block, "result: UNSOUND");
+}
+
+/// Assert `property` appears as `Failed`/`Unknown` in `block`, matching the
+/// plain, `[hazard]`-prefixed, and `[option]`-prefixed report forms.
+fn assert_property_failed(block: &str, property: &str, function: &str) {
+    let matches_plain = block.contains(&format!("{property} | Failed"))
+        || block.contains(&format!("{property} | Unknown"));
+    let matches_with_args = block.lines().any(|line| {
+        line.contains(&format!("{property}("))
+            && (line.contains(" | Failed") || line.contains(" | Unknown"))
+    });
+    let matches_hazard = block.contains(&format!("[hazard] {property} | Failed"))
+        || block.contains(&format!("[hazard] {property} | Unknown"));
+    let matches_option = block.contains(&format!("[option] {property} | Failed"))
+        || block.contains(&format!("[option] {property} | Unknown"));
+    assert!(
+        matches_plain || matches_with_args || matches_hazard || matches_option,
+        "Expected {property} | Failed/Unknown for {function}\nBlock:\n{block}"
+    );
+}
+
+fn assert_function_result(output: &str, function: &str, result_pat: &str) {
+    assert_contain(output, &format!("function: {function}"));
+    let block = extract_block_after(output, &format!("function: {function}"));
+    assert!(
+        block.contains(&format!("result: {result_pat}")),
+        "Expected result: {result_pat} for {function}\nBlock:\n{block}"
+    );
+}
+
+/// Like assert_unproved_exclusive but expects a different result string (e.g. "HAZARD").
+fn assert_unproved_exclusive_with_result(
+    output: &str,
+    function: &str,
+    allowed: &[&str],
+    result_pat: &str,
+) {
+    assert_contain(output, &format!("function: {function}"));
+    let block = extract_block_after(output, &format!("function: {function}"));
+
+    // At least the primary (first) property must appear as Failed/Unknown.
+    // Hazard properties are printed with a [hazard] prefix; match either form.
+    if let Some(primary) = allowed.first() {
+        assert_property_failed(&block, primary, function);
+    }
+
+    // No property outside the allowed set may appear as Failed/Unknown.
+    let mut actual: Vec<&str> = Vec::new();
+    for line in block.lines() {
+        for sfx in ["| Failed", "| Unknown"] {
+            let Some(idx) = line.find(sfx) else { continue };
+            // Skip [option] and [hazard] lines — they don't count as unproved preconditions.
+            let prefix = line[..idx].trim_end();
+            if prefix.contains("[hazard]") || prefix.contains("[option]") {
+                continue;
+            }
+            let prop = prefix.rsplit(' ').next().unwrap_or("");
+            if !prop.is_empty() && prop != "Unknown" {
+                actual.push(prop);
+            }
+        }
+    }
+    actual.sort();
+    actual.dedup();
+    let unexpected: Vec<_> = actual.iter().filter(|p| !allowed.contains(p)).collect();
+    assert!(
+        unexpected.is_empty(),
+        "Unexpected Failed/Unknown for {function}: {unexpected:?}\nAllowed: {allowed:?}\nBlock:\n{block}"
+    );
+    assert_contain(block, &format!("result: {result_pat}"));
+}
+
+fn extract_block_after<'a>(text: &'a str, marker: &str) -> &'a str {
+    let Some(pos) = text.match_indices(marker).find_map(|(pos, _)| {
+        let after = &text[pos + marker.len()..];
+        after
+            .split('\n')
+            .next()
+            .is_some_and(|tail| tail.trim().is_empty())
+            .then_some(pos)
+    }) else {
+        return "";
+    };
+    let rest = &text[pos + marker.len()..];
+    match rest.find("function: ") {
+        Some(end) => &rest[..end],
+        None => rest,
+    }
+}
+
+const CMD_CHECK_UAF: &[&str] = &["check", "-f"];
+const CMD_CHECK_MEMLEAK: &[&str] = &["check", "-m"];
+const CMD_ANALYZE_ALIAS: &[&str] = &["analyze", "alias"];
+const CMD_ANALYZE_ALIAS_MFP: &[&str] = &["analyze", "alias", "--strategy", "mfp"];
+const CMD_ANALYZE_HEAPOWNER: &[&str] = &["analyze", "heapowner"];
+const CMD_ANALYZE_PATHS: &[&str] = &["analyze", "paths"];
+const CMD_ANALYZE_PATHS_REPEAT_1: &[&str] = &["analyze", "paths", "--postfix-repeat", "1"];
+const CMD_ANALYZE_PATHS_REPEAT_2: &[&str] = &["analyze", "paths", "--postfix-repeat", "2"];
+const CMD_ANALYZE_SAFETYFLOW: &[&str] = &["analyze", "safetyflow"];
+const CMD_ANALYZE_SSA: &[&str] = &["analyze", "ssa"];
+const CMD_ANALYZE_RANGE: &[&str] = &["analyze", "range"];
+const CMD_ANALYZE_CALLGRAPH: &[&str] = &["analyze", "callgraph"];
+const CMD_ANALYZE_ADG: &[&str] = &["analyze", "adg", "--dump", "api_graph.yml"];
+const CMD_VERIFY_SCAN: &[&str] = &["verify", "--mode", "scan"];
+
+// ── Verify backend ──────────────────────────────────────────────
+const CMD_VERIFY_TARGETED: &[&str] = &["verify", "--mode", "targeted"];
+const CMD_VERIFY_REPEAT_0: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "0"];
+const CMD_VERIFY_REPEAT_1: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "1"];
+const CMD_VERIFY_REPEAT_2: &[&str] = &["verify", "--mode", "targeted", "--postfix-repeat", "2"];
+
+macro_rules! verify_sound {
+    ($dir:literal, $func:literal) => {{
+        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+        $crate::assert_function_result(&output, $func, "SOUND");
+    }};
+}
+
+macro_rules! verify_unsound {
+    ($dir:literal, $func:literal, $prop:literal) => {{
+        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+        $crate::assert_unproved_exclusive(&output, $func, &[$prop]);
+    }};
+}
+
+macro_rules! sound_tests {
+    ($($name:ident: $dir:literal => $func:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                verify_sound!($dir, $func);
+            }
+        )*
+    };
+}
+
+macro_rules! unsound_tests {
+    ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                verify_unsound!($dir, $func, $prop);
+            }
+        )*
+    };
+}
+
+/// Declare one test per entry that runs `verify` once on `dir` and asserts
+/// every listed function is SOUND. Use for a fixture holding several sound
+/// functions, so it is verified once instead of once per function.
+macro_rules! sound_tests_multi {
+    ($($name:ident: $dir:literal => [$($func:literal),+ $(,)?]),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+                $(
+                    $crate::assert_function_result(&output, $func, "SOUND");
+                )+
+            }
+        )+
+    };
+}
+
+/// Declare one test per entry that runs `verify` once on `dir` and asserts
+/// every listed function is UNSOUND with the given property as its only
+/// unproved one. Use for a fixture holding several unsound functions sharing
+/// one property.
+macro_rules! unsound_tests_multi {
+    ($($name:ident: $dir:literal => [$($func:literal => $prop:literal),+ $(,)?]),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+                $(
+                    $crate::assert_unproved_exclusive(&output, $func, &[$prop]);
+                )+
+            }
+        )+
+    };
+}
+
+macro_rules! verify_unsound_hazard {
+    ($dir:literal, $func:literal, $prop:literal) => {{
+        let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+        $crate::assert_unproved_exclusive_with_result(&output, $func, &[$prop], "UNSOUND");
+    }};
+}
+
+macro_rules! unsound_hazard_tests {
+    ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                verify_unsound_hazard!($dir, $func, $prop);
+            }
+        )*
+    };
+}
+
+/// Declare many UNSOUND tests that pin only the *primary* property. Unlike
+/// [`unsound_tests!`], which requires the given property to be the *only*
+/// unproved one, this only asserts the property fails (the failing set may
+/// cascade, e.g. an unannotated raw-pointer field fails `NonNull`/`ValidPtr`/
+/// `Align`/`Alias` together).
+macro_rules! unsound_weak_tests {
+    ($($name:ident: $dir:literal => $func:literal => $prop:literal),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let output = $crate::run_with_args($dir, CMD_VERIFY_TARGETED);
+                $crate::assert_unproved(&output, $func, $prop);
+            }
+        )*
+    };
+}
+
+macro_rules! check_contain_test {
+    ($name:ident, $dir:literal, $cmd:ident, $pattern:literal) => {
+        #[test]
+        fn $name() {
+            let output = run_with_args($dir, $cmd);
+            assert_contain(&output, $pattern);
+        }
+    };
+}
+
+macro_rules! check_not_contain_test {
+    ($name:ident, $dir:literal, $cmd:ident, $pattern:literal) => {
+        #[test]
+        fn $name() {
+            let output = run_with_args($dir, $cmd);
+            assert_not_contain(&output, $pattern);
+        }
+    };
+}
+
+include!("suites/check.rs");
+include!("suites/analyze.rs");
+include!("suites/verify_units.rs");
+include!("suites/verify_cases.rs");
+include!("suites/opt.rs");
+
+#[test]
+fn all_fixture_dirs_tested() {
+    let all_sources = [
+        include_str!("suites/check.rs"),
+        include_str!("suites/analyze.rs"),
+        include_str!("suites/verify_units.rs"),
+        include_str!("suites/verify_cases.rs"),
+        include_str!("suites/opt.rs"),
+    ]
+    .concat();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let categories: &[&str] = &["check", "analyze", "verify_units", "verify_cases", "opt"];
+
+    let mut missing = Vec::new();
+    for cat in categories {
+        let cat_dir = root.join(cat);
+        if !cat_dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&cat_dir).expect("read dir failed") {
+            let entry = entry.expect("read entry failed");
+            let name = entry.file_name();
+            let dir_path = format!("{}/{}", cat, name.to_str().unwrap());
+            if !entry.file_type().expect("file_type failed").is_dir() {
+                continue;
+            }
+            if !all_sources.contains(&dir_path) {
+                missing.push(dir_path);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "Fixture directories not referenced in any test:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+#[test]
+fn std_contracts_valid() {
+    let json = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/contract/assets/std-api-requires.json"),
+    )
+    .expect("failed to read contracts JSON");
+    let db: std::collections::HashMap<String, Vec<serde_json::Value>> =
+        serde_json::from_str(&json).expect("failed to parse contracts JSON");
+
+    for (key, entries) in &db {
+        for entry in entries {
+            if entry.get("any").is_some() {
+                assert!(
+                    entry["any"].is_array(),
+                    "{key}: any entry missing 'any' array"
+                );
+            } else {
+                assert!(entry["tag"].is_string(), "{key}: missing or invalid tag");
+                assert!(entry["args"].is_array(), "{key}: missing or invalid args");
+            }
+        }
+    }
+    assert!(!db.is_empty(), "contract database is empty");
 }

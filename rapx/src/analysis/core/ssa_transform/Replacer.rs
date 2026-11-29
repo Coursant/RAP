@@ -2,6 +2,7 @@
 #![allow(unused_variables)]
 #![allow(dead_code)]
 use super::SSATransformer::SSATransformer;
+use crate::compat::MirTerminatorExt as _;
 use rustc_abi::FieldIdx;
 use rustc_hir::def_id::DefIdMap;
 use rustc_index::IndexVec;
@@ -113,7 +114,8 @@ impl<'tcx> Replacer<'tcx> {
     fn essa_process_basic_block(&mut self, bb: BasicBlock, body: &mut Body<'tcx>) {
         let switch_block_data = body.basic_blocks[bb].clone();
 
-        if let Some(terminator) = &switch_block_data.terminator {
+        {
+            let terminator = switch_block_data.rapx_terminator();
             if let TerminatorKind::SwitchInt { discr, targets, .. } = &terminator.kind {
                 if targets.iter().count() == 1 {
                     let (value, target) = targets.iter().next().unwrap();
@@ -132,9 +134,10 @@ impl<'tcx> Replacer<'tcx> {
         switch_block: &BasicBlockData<'tcx>,
     ) -> Option<(Operand<'tcx>, Operand<'tcx>, BinOp)> {
         for stmt in &switch_block.statements {
-            if let StatementKind::Assign(box (lhs, Rvalue::BinaryOp(bin_op, box (op1, op2)))) =
-                &stmt.kind
+            if let StatementKind::Assign(assignment) = &stmt.kind
+                && let (lhs, Rvalue::BinaryOp(bin_op, operands)) = &**assignment
             {
+                let (op1, op2) = &**operands;
                 if lhs == place {
                     let return_op1: &Operand<'tcx> = &op1;
                     let return_op2: &Operand<'tcx> = &op2;
@@ -176,10 +179,11 @@ impl<'tcx> Replacer<'tcx> {
         while visited.insert(current_block) {
             let data = &body.basic_blocks[current_block];
             for stmt in data.statements.iter().rev() {
-                if let StatementKind::Assign(box (lhs, rvalue)) = &stmt.kind {
+                if let StatementKind::Assign(assignment) = &stmt.kind {
+                    let (lhs, rvalue) = &**assignment;
                     if *lhs == current_place {
                         match rvalue {
-                            Rvalue::Use(op) => return op.clone(),
+                            Rvalue::Use(op, ..) => return op.clone(),
                             _ => return Operand::Copy(current_place),
                         }
                     }
@@ -482,7 +486,7 @@ impl<'tcx> Replacer<'tcx> {
     fn process_basic_block(&mut self, bb: BasicBlock, body: &mut Body<'tcx>) {
         self.rename_statement(bb, body);
         self.rename_terminator(bb, body);
-        let terminator = body.basic_blocks[bb].terminator();
+        let terminator = body.basic_blocks[bb].rapx_terminator();
         let successors: Vec<_> = terminator.successors().collect();
         if let TerminatorKind::SwitchInt { targets, .. } = &terminator.kind {
             if targets.iter().count() == 1 {
@@ -516,7 +520,8 @@ impl<'tcx> Replacer<'tcx> {
                     }
 
                     // Proceed to rename the variable in the ESSA statement.
-                    if let StatementKind::Assign(box (_, rvalue)) = &mut statement.kind {
+                    if let StatementKind::Assign(assignment) = &mut statement.kind {
+                        let (_, rvalue) = &mut **assignment;
                         if let Rvalue::Aggregate(_, operands) = rvalue {
                             // The first operand (index 0) is the variable that needs to be renamed/replaced.
                             let mut index = 0;
@@ -554,7 +559,8 @@ impl<'tcx> Replacer<'tcx> {
             };
 
             if SSATransformer::is_phi_statement(&self.ssatransformer, statement) {
-                if let StatementKind::Assign(box (_, rvalue)) = &mut statement.kind {
+                if let StatementKind::Assign(assignment) = &mut statement.kind {
+                    let (_, rvalue) = &mut **assignment;
                     if let Rvalue::Aggregate(_, operands) = rvalue {
                         let operand_count = operands.len();
                         let index = *self.ssatransformer.phi_index.entry(location).or_insert(0);
@@ -580,7 +586,8 @@ impl<'tcx> Replacer<'tcx> {
             let is_essa = SSATransformer::is_essa_statement(&self.ssatransformer, statement);
 
             match &mut statement.kind {
-                StatementKind::Assign(box (place, rvalue)) => {
+                StatementKind::Assign(assignment) => {
+                    let (place, rvalue) = &mut **assignment;
                     if !is_phi {
                         if !is_essa {
                             rap_trace!(
@@ -611,7 +618,8 @@ impl<'tcx> Replacer<'tcx> {
     }
 
     fn rename_terminator(&mut self, bb: BasicBlock, body: &mut Body<'tcx>) {
-        let terminator: &mut Terminator<'tcx> = body.basic_blocks.as_mut()[bb].terminator_mut();
+        let terminator: &mut Terminator<'tcx> =
+            body.basic_blocks.as_mut()[bb].rapx_terminator_mut();
         match &mut terminator.kind {
             TerminatorKind::Call {
                 args, destination, ..
@@ -621,7 +629,7 @@ impl<'tcx> Replacer<'tcx> {
                         Operand::Copy(place) | Operand::Move(place) => {
                             self.replace_place(place, &bb);
                         }
-                        Operand::Constant(const_operand) => {}
+                        Operand::Constant(_) | Operand::RuntimeChecks(_) => {}
                     }
                 }
                 self.rename_local_def(destination, &bb, true);
@@ -653,14 +661,14 @@ impl<'tcx> Replacer<'tcx> {
 
     fn replace_rvalue(&mut self, rvalue: &mut Rvalue<'tcx>, bb: &BasicBlock) {
         match rvalue {
-            Rvalue::Use(operand)
+            Rvalue::Use(operand, ..)
             | Rvalue::Repeat(operand, _)
             | Rvalue::UnaryOp(_, operand)
-            | Rvalue::Cast(_, operand, _)
-            | Rvalue::ShallowInitBox(operand, _) => {
+            | Rvalue::Cast(_, operand, _) => {
                 self.replace_operand(operand, &bb);
             }
-            Rvalue::BinaryOp(_, box (lhs, rhs)) => {
+            Rvalue::BinaryOp(_, operands) => {
+                let (lhs, rhs) = &mut **operands;
                 self.replace_operand(lhs, &bb);
                 self.replace_operand(rhs, &bb);
             }

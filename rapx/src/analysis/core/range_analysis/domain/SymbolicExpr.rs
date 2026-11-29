@@ -7,19 +7,18 @@
 use rust_intervals::NothingBetween;
 use rustc_infer::infer::region_constraints;
 
-use crate::analysis::core::range_analysis::domain::ConstraintGraph::ConstraintGraph;
-use crate::analysis::core::range_analysis::domain::domain::{
+use crate::analysis::remove_const_range::domain::ConstraintGraph::ConstraintGraph;
+use crate::analysis::remove_const_range::domain::domain::{
     ConstConvert, IntervalArithmetic, VarNode, VarNodes,
 };
-use crate::analysis::core::range_analysis::{Range, RangeType};
+use crate::analysis::remove_const_range::{Range, RangeType};
+use crate::compat::FxHashMap;
 use crate::{rap_debug, rap_trace};
 use num_traits::{Bounded, CheckedAdd, CheckedSub, One, ToPrimitive, Zero, ops};
 use rustc_abi::FieldIdx;
 use rustc_abi::Size;
-use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
-use rustc_middle::mir::coverage::Op;
 use rustc_middle::mir::{
     BasicBlock, BinOp, BorrowKind, CastKind, Local, LocalDecl, Operand, Place, Rvalue, Statement,
     StatementKind, Terminator, UnOp,
@@ -213,6 +212,7 @@ where
                     Some(Self::from_place_with_ctx(&place, place_ctx))
                 }
                 Operand::Constant(c) => T::from_const(&c.const_).map(SymbExpr::Value),
+                Operand::RuntimeChecks(_) => None,
             })
             .unwrap_or(SymbExpr::Unknown)
     }
@@ -272,6 +272,7 @@ where
             Operand::Constant(c) => T::from_const(&c.const_)
                 .map(SymbExpr::Value)
                 .unwrap_or(SymbExpr::Unknown),
+            Operand::RuntimeChecks(_) => SymbExpr::Unknown,
         }
     }
 
@@ -280,8 +281,9 @@ where
         T: ConstConvert,
     {
         match rvalue {
-            Rvalue::Use(op) => Self::from_operand(op, &place_ctx),
-            Rvalue::BinaryOp(bin_op, box (lhs, rhs)) => {
+            Rvalue::Use(op, ..) => Self::from_operand(op, &place_ctx),
+            Rvalue::BinaryOp(bin_op, operands) => {
+                let (lhs, rhs) = &**operands;
                 let left = Self::from_operand(lhs, &place_ctx);
                 let right = Self::from_operand(rhs, &place_ctx);
 
@@ -325,11 +327,10 @@ where
             }
             Rvalue::ThreadLocalRef(..)
             | Rvalue::Repeat(..)
-            | Rvalue::ShallowInitBox(..)
-            | Rvalue::NullaryOp(..)
             | Rvalue::Discriminant(..)
-            | Rvalue::CopyForDeref(..) => SymbExpr::Unknown,
-            Rvalue::WrapUnsafeBinder(operand, ty) => todo!(),
+            | Rvalue::CopyForDeref(..)
+            | Rvalue::Reborrow(..)
+            | Rvalue::WrapUnsafeBinder(..) => SymbExpr::Unknown,
         }
     }
 
@@ -603,7 +604,7 @@ where
 
     fn extract_linear_terms(&self, sign: i128, terms: &mut Vec<(i128, SymbExpr<'tcx, T>)>) {
         match self {
-            SymbExpr::Binary(op, box lhs, box rhs) => match op {
+            SymbExpr::Binary(op, lhs, rhs) => match op {
                 BinOp::Add | BinOp::AddUnchecked | BinOp::AddWithOverflow => {
                     lhs.extract_linear_terms(sign, terms);
                     rhs.extract_linear_terms(sign, terms);
@@ -614,7 +615,7 @@ where
                 }
                 _ => terms.push((sign, self.clone())),
             },
-            SymbExpr::Unary(UnOp::Neg, box inner) => {
+            SymbExpr::Unary(UnOp::Neg, inner) => {
                 inner.extract_linear_terms(-sign, terms);
             }
             _ => terms.push((sign, self.clone())),

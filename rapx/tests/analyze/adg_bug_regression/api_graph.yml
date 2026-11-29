@@ -1,0 +1,12 @@
+nodes:
+- type: api
+  path: dummy
+  generic_args: []
+- type: ty
+  path: A
+edges:
+- from: 1
+  to: 0
+  kind:
+    type: Arg
+    no: 0

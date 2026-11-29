@@ -1,0 +1,489 @@
+use crate::compat::MirTerminatorExt as _;
+use super::CalleeBodies;
+use crate::analysis::path::{CallArg, CallBinding, PathTree};
+use crate::vm::constructor_policy::ConstructorMirMode;
+use crate::compat::{FxHashMap, FxHashSet};
+use crate::def_ids::lang_api::{self, LangItem};
+use crate::util::fn_info::{self, FnKind};
+use crate::util::{mir_utils, name::get_adt_self_ty, resolve};
+use crate::limit::{HINTED_CALLEE_BLOCK_LIMIT, LOCAL_CALLEE_BLOCK_LIMIT};
+use crate::contract::ensures::has_slice_offset_ensures;
+use crate::verify::config::VerifyConfig;
+use crate::vm::constructor_policy::effective_constructor_mir_mode;
+use std::rc::Rc;
+use rustc_attr_ir::InlineAttr;
+use rustc_hir::def_id::DefId;
+use rustc_middle::{
+    mir::{BasicBlock, Body, Operand, Terminator, TerminatorKind},
+    ty::{EarlyBinder, Instance, InstanceKind, TyCtxt, TyKind},
+};
+
+pub(crate) type EntryBodies<'tcx> = FxHashMap<usize, &'tcx Body<'tcx>>;
+
+/// Maps callsites to callee block identities and argument bindings.
+pub(crate) struct CallSiteIndex<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    config: Rc<VerifyConfig>,
+    blocks: Vec<(DefId, usize)>,
+    bodies: FxHashMap<usize, Body<'tcx>>,
+    instances: FxHashMap<usize, Instance<'tcx>>,
+    callee_bodies: CalleeBodies<'tcx>,
+    bindings: FxHashMap<usize, CallBinding>,
+    pub(crate) entries: FxHashMap<usize, Vec<usize>>,
+    trait_impl_limited: bool,
+}
+
+impl<'tcx> CallSiteIndex<'tcx> {
+    pub(crate) fn new(
+        tcx: TyCtxt<'tcx>,
+        config: Rc<VerifyConfig>,
+        root: DefId,
+        body: Option<Body<'tcx>>,
+        callee_bodies: CalleeBodies<'tcx>,
+    ) -> Self {
+        let block_count = body
+            .as_ref()
+            .map(|body| body.basic_blocks.len())
+            .unwrap_or_else(|| tcx.optimized_mir(root).basic_blocks.len());
+        let blocks = (0..block_count)
+            .map(|index| (root, index))
+            .collect();
+        let mut bodies = FxHashMap::default();
+        if let Some(body) = body {
+            bodies.insert(0, body);
+        }
+        Self {
+            tcx,
+            config,
+            blocks,
+            bodies,
+            instances: FxHashMap::default(),
+            callee_bodies,
+            bindings: FxHashMap::default(),
+            entries: FxHashMap::default(),
+            trait_impl_limited: false,
+        }
+    }
+
+    pub(crate) fn attach_metadata(self, tree: &mut PathTree) {
+        if self.trait_impl_limited {
+            tree.mark_trait_impl_limited();
+        }
+        let mut parents = FxHashMap::default();
+        for (&call_block, entries) in &self.entries {
+            let parent = call_block - self.blocks[call_block].1;
+            for &entry in entries {
+                parents.insert(entry, parent);
+            }
+        }
+        let expanded_calls = self.entries.keys().copied().collect();
+        tree.set_block_metadata(self.blocks, self.bindings, parents, expanded_calls);
+    }
+
+    pub(crate) fn blocks(&self) -> &[(DefId, usize)] {
+        &self.blocks
+    }
+
+    pub(crate) fn tcx(&self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+
+    pub(crate) fn body(&self, block: usize) -> &Body<'tcx> {
+        let (def_id, local) = self.blocks[block];
+        self.bodies
+            .get(&(block - local))
+            .unwrap_or_else(|| self.tcx.optimized_mir(def_id))
+    }
+
+    pub(crate) fn has_body_override(&self, entry: usize) -> bool {
+        self.bodies.contains_key(&entry)
+    }
+
+    pub(crate) fn unambiguous_bodies(&self) -> CalleeBodies<'tcx> {
+        let mut bodies = self.callee_bodies.clone();
+        let mut chosen = FxHashMap::default();
+        let mut conflicting = FxHashSet::default();
+        for (&entry, &instance) in &self.instances {
+            let callee = self.blocks[entry].0;
+            if let Some(previous) = chosen.insert(callee, (instance, entry))
+                && previous.0 != instance
+            {
+                conflicting.insert(callee);
+            }
+        }
+        for &entry in self.bindings.keys() {
+            let callee = self.blocks[entry].0;
+            if chosen.contains_key(&callee) && !self.instances.contains_key(&entry) {
+                conflicting.insert(callee);
+            }
+        }
+        for (callee, (_, entry)) in chosen {
+            if !conflicting.contains(&callee)
+                && let Some(body) = self.bodies.get(&entry)
+            {
+                bodies.insert(callee, &*self.tcx.arena.alloc(body.clone()));
+            }
+        }
+        for callee in conflicting {
+            bodies.remove(&callee);
+        }
+        bodies
+    }
+
+    pub(crate) fn entry_bodies(&self) -> EntryBodies<'tcx> {
+        self.bodies
+            .iter()
+            .filter(|(entry, _)| **entry != 0)
+            .map(|(&entry, body)| {
+                let body: &'tcx Body<'tcx> = &*self.tcx.arena.alloc(body.clone());
+                (entry, body)
+            })
+            .collect()
+    }
+
+    fn terminator(&self, block: usize) -> Option<&Terminator<'tcx>> {
+        let (_, local) = self.blocks[block];
+        self.body(block)
+            .basic_blocks
+            .get(BasicBlock::from(local))
+            .map(|data| data.rapx_terminator())
+    }
+
+    pub(crate) fn normal_successor(&self, block: usize) -> Option<usize> {
+        let (_, local) = self.blocks[block];
+        let TerminatorKind::Call {
+            target: Some(target),
+            ..
+        } = &self.terminator(block)?.kind
+        else {
+            return None;
+        };
+        Some(block - local + target.as_usize())
+    }
+
+    fn call_chain_contains(&self, block: usize, callee: DefId, parent_of_entry: &FxHashMap<usize, usize>) -> bool {
+        let mut entry = block - self.blocks[block].1;
+        loop {
+            if self.blocks[entry].0 == callee {
+                return true;
+            }
+            let Some(&parent) = parent_of_entry.get(&entry) else { return false };
+            entry = parent - self.blocks[parent].1;
+        }
+    }
+
+    pub(crate) fn collect(&mut self) {
+        let mut expanded = FxHashSet::default();
+        let mut parent_of_entry: FxHashMap<usize, usize> = FxHashMap::default();
+        expanded.insert(self.blocks[0].0);
+        let mut next_block = 0;
+        loop {
+            let block_count = self.blocks.len();
+            let mut pending = Vec::new();
+            for block in next_block..block_count {
+                let Some(terminator) = self.terminator(block) else {
+                    continue;
+                };
+                let TerminatorKind::Call {
+                    func,
+                    target: Some(_),
+                    ..
+                } = &terminator.kind
+                else {
+                    continue;
+                };
+                let Some(base_callee) = mir_utils::dep_callee_def_id(func) else {
+                    continue;
+                };
+                let actual_caller = self.blocks[block].0;
+                // Bodies instantiated under the root retain its unresolved
+                // generic arguments (not the callee's parameter indices).
+                let caller = if self.callee_bodies.contains_key(&actual_caller) {
+                    self.blocks[0].0
+                } else {
+                    actual_caller
+                };
+                let cross_crate = base_callee.as_local().is_none();
+                let is_trait_method = self
+                    .tcx
+                    .opt_associated_item(base_callee)
+                    .and_then(|item| item.trait_container(self.tcx))
+                    .is_some();
+                let effect_modeled = crate::verify::call_summary::effects::has_registered_effect(
+                    self.tcx,
+                    Some(base_callee),
+                ) || has_slice_offset_ensures(self.tcx, base_callee);
+                let resolve_to_impl = !cross_crate || !is_trait_method || !effect_modeled;
+                if caller.as_local().is_none() && !(is_trait_method && resolve_to_impl) {
+                    continue;
+                }
+                let callee = if resolve_to_impl {
+                    resolve::resolve_callee_def_id(self.tcx, caller, func)
+                        .unwrap_or(base_callee)
+                } else {
+                    base_callee
+                };
+                if fn_info::get_type(self.tcx, callee) == FnKind::Constructor
+                    && matches!(
+                        effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default),
+                        ConstructorMirMode::False
+                    )
+                {
+                    continue;
+                }
+                // An instantiated root can resolve Clone at this callsite.
+                // Leave the call in the path so the VM executes that exact MIR.
+                if self.bodies.contains_key(&0)
+                    && crate::def_ids::lang_api::is_clone(self.tcx, base_callee)
+                    && resolve::resolve_callee_instance(self.tcx, caller, func).is_some_and(
+                        |instance| {
+                            matches!(instance.def, InstanceKind::Item(_))
+                                && instance.def_id() == callee
+                                && instance
+                                    .args
+                                    .types()
+                                    .all(|ty| !mir_utils::ty_has_type_param(ty))
+                        },
+                    )
+                    && self.tcx.is_mir_available(callee)
+                {
+                    continue;
+                }
+                if is_trait_method {
+                    let resolved_instance = resolve::resolve_callee_instance(self.tcx, caller, func);
+                    let is_virtual = resolved_instance
+                        .is_some_and(|instance| resolve::instance_def_id(self.tcx, instance).1);
+                    // A trait default body is not selected by an unresolved call.
+                    let unresolved = callee == base_callee
+                        && !resolved_instance.is_some_and(|instance| matches!(instance.def, InstanceKind::Item(_)));
+                    if is_virtual || unresolved {
+                        if !effect_modeled && !resolve::is_compiler_callable_trait_method(self.tcx, base_callee) {
+                            if let Some(candidates) = resolve::possible_trait_impl_methods(self.tcx, caller, base_callee, func, is_virtual) {
+                                // Enumerated impls are bounded even when all currently known
+                                // candidates fit: downstream crates may add more implementations.
+                                if !candidates.is_empty() {
+                                    self.trait_impl_limited = true;
+                                }
+                                for candidate in candidates.into_iter().take(self.config.trait_impl_limit()) {
+                                    if !self.call_chain_contains(block, candidate.def_id, &parent_of_entry) {
+                                        pending.push((block, candidate.def_id, candidate.instance));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let generic_const_call = cross_crate
+                    && mir_utils::has_generic_const_call_argument(self.tcx, callee);
+                let size_or_align_of =
+                    crate::def_ids::diagnostic_api::is_mem_size_or_align_of(self.tcx, callee);
+                let returns_adt = self.tcx.is_mir_available(callee)
+                    && matches!(
+                        self.tcx.optimized_mir(callee).return_ty().kind(),
+                        TyKind::Adt(..)
+                    );
+                let generic_callee = self.tcx.is_mir_available(callee)
+                    && self.tcx.generics_of(callee).requires_monomorphization(self.tcx);
+                let unmodeled_generic_call = (generic_callee
+                    || (returns_adt && (cross_crate || is_trait_method)))
+                    && mir_utils::has_unmodeled_generic_call(self.tcx, callee);
+                let generic_trait_call = !cross_crate && generic_callee && unmodeled_generic_call;
+                let trait_method = self
+                    .tcx
+                    .opt_associated_item(callee)
+                    .and_then(|item| item.trait_item_def_id())
+                    .unwrap_or(base_callee);
+                let modeled_comparison = self
+                    .tcx
+                    .trait_of_assoc(trait_method)
+                    .is_some_and(|trait_id| {
+                        lang_api::matches(self.tcx, trait_id, LangItem::PartialEq)
+                            || lang_api::matches(self.tcx, trait_id, LangItem::PartialOrd)
+                    });
+                let instantiate = self.tcx.is_mir_available(callee)
+                    && ((returns_adt
+                            && (cross_crate || is_trait_method)
+                            && (unmodeled_generic_call || generic_const_call || generic_callee))
+                        || (cross_crate
+                            && generic_callee
+                            && unmodeled_generic_call
+                            && !modeled_comparison)
+                        || generic_trait_call
+                        || self.tcx.optimized_mir(callee).basic_blocks.len() == 1);
+                let instance = instantiate
+                    .then(|| resolve::resolve_callee_instance(self.tcx, caller, func))
+                    .flatten()
+                    .filter(|instance| {
+                        let has_concrete_arg = instance
+                            .args
+                            .types()
+                            .any(|ty| !mir_utils::ty_has_type_param(ty));
+                        matches!(instance.def, InstanceKind::Item(_))
+                            && instance.def_id() == callee
+                            && !instance.args.is_empty()
+                            && instance.args.types().all(|ty| {
+                                !mir_utils::ty_has_type_param(ty)
+                                    || size_or_align_of
+                                    || (generic_trait_call && has_concrete_arg)
+                                    || (cross_crate
+                                        && returns_adt
+                                        && matches!(ty.kind(), TyKind::Adt(..)))
+                            })
+                            && instance.args.consts().all(|c| {
+                                !matches!(c.kind(), rustc_middle::ty::ConstKind::Param(_))
+                            })
+                    });
+                if generic_const_call && instance.is_none() && returns_adt {
+                    continue;
+                }
+                let cross_crate_trait_default =
+                    cross_crate
+                        && is_trait_method
+                        && self.tcx.is_mir_available(base_callee)
+                        && (callee == base_callee
+                            || self.tcx.fn_sig(base_callee).skip_binder().safety()
+                                != rustc_hir::Safety::Unsafe);
+                let range_next = self
+                    .tcx
+                    .opt_item_name(callee)
+                    .is_some_and(|name| name.as_str() == "next")
+                    && get_adt_self_ty(self.tcx, callee).is_some_and(|ty| {
+                        matches!(ty.kind(), TyKind::Adt(adt, _)
+                            if matches!(
+                                mir_utils::range_kind(self.tcx, adt.did()),
+                                mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive
+                            ))
+                    });
+                let ctor_mode =
+                    (fn_info::get_type(self.tcx, callee) == FnKind::Constructor)
+                        .then(|| effective_constructor_mir_mode(self.tcx, callee, ConstructorMirMode::Default));
+                if crate::def_ids::intrinsic_api::is_intrinsic(self.tcx, callee)
+                    || !self.tcx.is_mir_available(callee)
+                    || expanded.contains(&callee)
+                    || (crate::verify::call_summary::effects::has_registered_effect(self.tcx, Some(callee))
+                        && !matches!(ctor_mode, Some(ConstructorMirMode::True)))
+                    || has_slice_offset_ensures(self.tcx, callee)
+                    || crate::def_ids::other_api::is_ub_check(self.tcx, callee)
+                    || (range_next
+                        && mir_utils::blocks_reachable_after_call(
+                            self.tcx,
+                            actual_caller,
+                            BasicBlock::from(self.blocks[block].1),
+                        )
+                        .contains(&BasicBlock::from(self.blocks[block].1)))
+                    || cross_crate_trait_default
+                {
+                    continue;
+                }
+                let small_local = !cross_crate && {
+                    let limit = if matches!(
+                        self.tcx.codegen_fn_attrs(callee).inline,
+                        InlineAttr::Hint | InlineAttr::Always
+                    ) {
+                        HINTED_CALLEE_BLOCK_LIMIT
+                    } else {
+                        LOCAL_CALLEE_BLOCK_LIMIT
+                    };
+                    self.tcx.optimized_mir(callee).basic_blocks.len() <= limit
+                };
+                if cross_crate || small_local {
+                    pending.push((block, callee, instance));
+                }
+            }
+            next_block = block_count;
+            if pending.is_empty() {
+                break;
+            }
+            for (_, callee, _) in &pending {
+                expanded.insert(*callee);
+            }
+            for (block, callee, instance) in pending {
+                let entry = self.blocks.len();
+                self.insert(block, callee, instance);
+                if self.blocks.len() > entry {
+                    parent_of_entry.insert(entry, block);
+                }
+            }
+        }
+        for entries in self.entries.values_mut() {
+            entries.sort_unstable();
+        }
+    }
+
+    fn insert(&mut self, call_block: usize, callee: DefId, instance: Option<Instance<'tcx>>) {
+        let Some(terminator) = self.terminator(call_block) else {
+            return;
+        };
+        let TerminatorKind::Call {
+            args, destination, ..
+        } = &terminator.kind
+        else {
+            return;
+        };
+        let args = args
+            .iter()
+            .map(|arg| {
+                if let Some(place) = arg.node.place() {
+                    return CallArg::Local(place.local.as_usize());
+                }
+                let Operand::Constant(constant) = &arg.node else {
+                    return CallArg::Opaque;
+                };
+                if mir_utils::offset_of_container(self.tcx, &constant.const_).is_some() {
+                    return CallArg::FieldOffset;
+                }
+                if matches!(
+                    constant.const_.ty().kind(),
+                    TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
+                ) && let Some(value) = mir_utils::operand_const_u128(&arg.node)
+                {
+                    return CallArg::Literal(value);
+                }
+                CallArg::Symbol(format!("{:?}", constant.const_))
+            })
+            .collect();
+        let binding = CallBinding {
+            args,
+            dest_local: destination.local.as_usize(),
+        };
+        let actual_parent = self.blocks[call_block].0;
+        let parent = if self.callee_bodies.contains_key(&actual_parent) {
+            self.blocks[0].0
+        } else {
+            actual_parent
+        };
+        let instantiated = instance
+            .filter(|instance| !resolve::has_unresolved_const_args(self.tcx, parent, instance.args))
+            .and_then(|instance| {
+                let mir = self.tcx.optimized_mir(instance.def_id());
+                instance
+                    .try_instantiate_mir_and_normalize_erasing_regions(
+                        self.tcx,
+                        crate::compat::typing_env_post_analysis(self.tcx, parent),
+                        EarlyBinder::bind(self.tcx, mir.clone()),
+                    )
+                    .ok()
+                    .map(|body| (instance, body))
+            });
+        let instantiated_body = instantiated
+            .as_ref()
+            .map(|(_, body)| body.clone())
+            .or_else(|| self.callee_bodies.get(&callee).map(|body| (**body).clone()));
+        let block_count = instantiated_body
+            .as_ref()
+            .map(|body| body.basic_blocks.len())
+            .unwrap_or_else(|| self.tcx.optimized_mir(callee).basic_blocks.len());
+        let entry = self.blocks.len();
+        if let Some((instance, _)) = instantiated {
+            self.instances.insert(entry, instance);
+        }
+        self.blocks
+            .extend((0..block_count).map(|local| (callee, local)));
+        if let Some(body) = instantiated_body {
+            self.bodies.insert(entry, body);
+        }
+        self.bindings.insert(entry, binding);
+        self.entries.entry(call_block).or_default().push(entry);
+    }
+}
